@@ -16,11 +16,12 @@ import { writeOdtFromBlocks } from './odt.js';
 import { writePptxFromBlocks } from './pptx.js';
 import { emitRtfFromFlow } from '../parse/rtf.js';
 import { emitEpubFromFlow } from '../parse/epub.js';
+import { emitFb2FromFlow } from '../parse/fb2.js';
 import { contentBlocksToFlow } from '../ir/projections.js';
 import { htmlToDocument, markdownToBlocks } from '../parse/html-blocks.js';
 import { ensureParentDir, writeFileAtomic } from '../utils/paths.js';
 
-type FlowWriteType = 'docx' | 'odt' | 'rtf' | 'epub' | 'pptx';
+type FlowWriteType = 'docx' | 'odt' | 'rtf' | 'epub' | 'fb2' | 'pptx';
 
 type ResolvedWrite = {
   blocks: ContentBlock[];
@@ -198,7 +199,7 @@ function writeResult(
 /**
  * Create a new document from scratch.
  *
- * Flow formats (docx / odt / rtf / epub / pptx):
+ * Flow formats (docx / odt / rtf / epub / fb2 / pptx):
  * - `{ content }` — plain paragraphs only (markdown markers are literal text)
  * - `{ blocks }` — structured ContentBlocks
  * - `{ format: 'markdown' | 'html', content }` — parse markup then emit rich structure
@@ -269,6 +270,7 @@ export async function writeDocument(
     input.type === 'odt' ||
     input.type === 'rtf' ||
     input.type === 'epub' ||
+    input.type === 'fb2' ||
     input.type === 'pptx'
   ) {
     const expected = `.${input.type}`;
@@ -315,9 +317,17 @@ export async function writeDocument(
       'title' in input && typeof input.title === 'string'
         ? input.title
         : 'Document';
+    if (input.type === 'fb2') {
+      noteLayoutUnsupported(
+        resolved,
+        'FB2 output keeps structure, bold/italic and line breaks; alignment, spacing, fonts and sizes are not applied'
+      );
+      await writeFileAtomic(filePath, emitFb2FromFlow(flow, title));
+      return writeResult(filePath, `Created FB2: ${filePath}`, resolved);
+    }
     noteLayoutUnsupported(
       resolved,
-      'EPUB output keeps structure and bold/italic; alignment, spacing, fonts and sizes are not applied'
+      'EPUB output keeps structure and bold/italic; alignment, spacing, fonts and sizes are not applied. A level-1 heading starts a new chapter.'
     );
     await writeFileAtomic(filePath, await emitEpubFromFlow(flow, title));
     return writeResult(filePath, `Created EPUB: ${filePath}`, resolved);

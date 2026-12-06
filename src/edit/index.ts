@@ -9,6 +9,7 @@ import { updateSpreadsheetCells } from './spreadsheet.js';
 import { editPptxText } from './pptx-ooxml.js';
 import { editOdtText } from './odt-xml.js';
 import { editEpubText } from './epub-xhtml.js';
+import { editFb2Text } from './fb2-xml.js';
 import { editRtfText } from './rtf-tokenizer.js';
 import { editFlowDocument } from './flow-rewrite.js';
 
@@ -120,6 +121,23 @@ export async function editDocument(
     return { path: filePath, ...result, mode: 'surgical' };
   }
 
+  if (op.type === 'fb2' && op.op === 'replace') {
+    if (ext && ext !== '.fb2') {
+      throw new DocumentError(
+        'INVALID_ARGUMENT',
+        `Expected .fb2 file for fb2 edit, got ${ext || '(no extension)'}`
+      );
+    }
+    const result = await editFb2Text(
+      filePath,
+      op.oldString,
+      op.newString,
+      op.replaceAll ?? false,
+      op.section
+    );
+    return { path: filePath, ...result, mode: 'surgical' };
+  }
+
   if (op.type === 'rtf' && op.op === 'replace') {
     if (ext && ext !== '.rtf') {
       throw new DocumentError(
@@ -163,5 +181,6 @@ export {
 export { editPptxText } from './pptx-ooxml.js';
 export { editOdtText } from './odt-xml.js';
 export { editEpubText } from './epub-xhtml.js';
+export { editFb2Text } from './fb2-xml.js';
 export { editRtfText, tokenizeRtfParagraphs } from './rtf-tokenizer.js';
 export { editFlowDocument } from './flow-rewrite.js';

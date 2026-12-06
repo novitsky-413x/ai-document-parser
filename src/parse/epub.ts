@@ -2,8 +2,9 @@ import JSZip from 'jszip';
 import { DocumentError, wrapError } from '../utils/errors.js';
 import { loadZipBuffer } from '../utils/zip.js';
 import { htmlToBlocks } from './html-blocks.js';
-import type { ParsedCanonical } from '../ir/types.js';
+import type { CanonicalFlowBlock, FlowChapter, ParsedCanonical } from '../ir/types.js';
 import { buildParsedCanonical, contentBlocksToFlow } from '../ir/projections.js';
+import { flowBookTitle } from './fb2.js';
 
 function resolveEpubHref(opfDir: string, href: string): string {
   let decoded = href;
@@ -53,16 +54,38 @@ export async function parseEpub(buf: Buffer): Promise<ParsedCanonical> {
       if (href) spine.push(href);
     }
 
-    const blocks: import('../ir/types.js').CanonicalFlowBlock[] = [];
+    const titleMatch = /<(?:\w+:)?title\b[^>]*>([^<]*)<\/(?:\w+:)?title>/i.exec(opf);
+    const bookTitle = titleMatch ? decodeXml(titleMatch[1]).trim() : undefined;
+
+    const blocks: CanonicalFlowBlock[] = [];
+    const chapters: FlowChapter[] = [];
     for (const href of spine) {
       const part = zip.file(href);
       if (!part) continue;
       const html = await part.async('string');
-      blocks.push(...contentBlocksToFlow(htmlToBlocks(html)));
+      const partBlocks = contentBlocksToFlow(htmlToBlocks(html));
+      const heading = partBlocks.find((block) => block.type === 'heading');
+      const headingText =
+        heading && heading.type === 'heading'
+          ? heading.runs.map((run) => run.text).join('').trim()
+          : '';
+      const htmlTitle = /<title\b[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
+      chapters.push({
+        index: chapters.length + 1,
+        title: headingText || (htmlTitle ? decodeXml(htmlTitle).trim() : '') || `Chapter ${chapters.length + 1}`,
+        href,
+      });
+      blocks.push(...partBlocks);
     }
 
     return buildParsedCanonical(
-      { kind: 'flow', format: 'epub', blocks },
+      {
+        kind: 'flow',
+        format: 'epub',
+        blocks,
+        ...(bookTitle ? { title: bookTitle } : {}),
+        chapters,
+      },
       [{ code: 'EPUB_SPINE_PARSE', message: 'EPUB parsed from spine XHTML content.' }]
     );
   } catch (err) {
@@ -71,22 +94,72 @@ export async function parseEpub(buf: Buffer): Promise<ParsedCanonical> {
   }
 }
 
+function chapterInnerHtml(blocks: CanonicalFlowBlock[]): Promise<string> {
+  return import('../convert/blocks.js').then(({ emitHtmlFromBlocks }) =>
+    import('../ir/projections.js').then(({ flowToContentBlocks }) =>
+      emitHtmlFromBlocks(flowToContentBlocks(blocks))
+        .replace(/^[\s\S]*?<body>\s*/i, '')
+        .replace(/\s*<\/body>[\s\S]*$/i, '')
+    )
+  );
+}
+
+type EpubChapter = { title: string; href: string; blocks: CanonicalFlowBlock[] };
+
+/**
+ * Level-1 headings start a new spine item. Text before the first heading is
+ * its own chapter. A document with no level-1 heading stays one chapter.
+ */
+function splitEpubChapters(blocks: CanonicalFlowBlock[], bookTitle: string): EpubChapter[] {
+  const chapters: EpubChapter[] = [];
+  let current: CanonicalFlowBlock[] = [];
+  const push = () => {
+    if (!current.length) return;
+    const index = chapters.length + 1;
+    const first = current[0];
+    const heading =
+      first?.type === 'heading' && first.level === 1
+        ? first.runs.map((run) => run.text).join('').trim()
+        : '';
+    const href = 'chapter.xhtml';
+    chapters.push({
+      title: heading || (index === 1 ? bookTitle : `Chapter ${index}`),
+      href,
+      blocks: current,
+    });
+    current = [];
+  };
+  for (const block of blocks) {
+    if (block.type === 'heading' && block.level === 1 && current.length) push();
+    current.push(block);
+  }
+  push();
+  if (!chapters.length) {
+    return [{ title: bookTitle, href: 'chapter.xhtml', blocks: [] }];
+  }
+  if (chapters.length === 1) return chapters;
+  return chapters.map((chapter, index) => ({
+    ...chapter,
+    href: `chapter-${index + 1}.xhtml`,
+    title: chapter.title || `Chapter ${index + 1}`,
+  }));
+}
+
 export async function emitEpubFromFlow(
-  blocks: import('../ir/types.js').CanonicalFlowBlock[],
+  blocks: CanonicalFlowBlock[],
   title = 'Document'
 ): Promise<Buffer> {
-  const { emitHtmlFromBlocks } = await import('../convert/blocks.js');
-  const { flowToContentBlocks } = await import('../ir/projections.js');
-  const htmlBody = emitHtmlFromBlocks(flowToContentBlocks(blocks))
-    .replace(/^[\s\S]*?<body>\s*/i, '')
-    .replace(/\s*<\/body>[\s\S]*$/i, '');
+  const bookTitle = flowBookTitle(blocks, title);
+  const chapters = splitEpubChapters(blocks, bookTitle);
+  const rendered = await Promise.all(
+    chapters.map(async (chapter) => ({
+      ...chapter,
+      html: await chapterInnerHtml(chapter.blocks),
+    }))
+  );
 
   const zip = new JSZip();
-  zip.file(
-    'mimetype',
-    'application/epub+zip',
-    { compression: 'STORE' }
-  );
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
   zip.file(
     'META-INF/container.xml',
     `<?xml version="1.0"?>
@@ -96,34 +169,57 @@ export async function emitEpubFromFlow(
   </rootfiles>
 </container>`
   );
+  const manifest = rendered
+    .map(
+      (chapter, index) =>
+        `    <item id="c${index + 1}" href="${chapter.href}" media-type="application/xhtml+xml"/>`
+    )
+    .concat('    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>')
+    .join('\n');
+  const spine = rendered
+    .map((_, index) => `    <itemref idref="c${index + 1}"/>`)
+    .join('\n');
+  const navItems = rendered
+    .map((chapter) => `<li><a href="${chapter.href}">${escapeXml(chapter.title)}</a></li>`)
+    .join('');
   zip.file(
     'OEBPS/content.opf',
     `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>${escapeXml(title)}</dc:title>
+    <dc:title>${escapeXml(bookTitle)}</dc:title>
     <dc:identifier id="uid">urn:uuid:ai-document-parser</dc:identifier>
   </metadata>
   <manifest>
-    <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
-    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+${manifest}
   </manifest>
   <spine>
-    <itemref idref="chapter"/>
+${spine}
   </spine>
 </package>`
   );
-  zip.file(
-    'OEBPS/chapter.xhtml',
-    `<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${escapeXml(title)}</title></head><body>${htmlBody}</body></html>`
-  );
+  for (const chapter of rendered) {
+    zip.file(
+      `OEBPS/${chapter.href}`,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${escapeXml(chapter.title)}</title></head><body>${chapter.html}</body></html>`
+    );
+  }
   zip.file(
     'OEBPS/nav.xhtml',
     `<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Nav</title></head><body><nav><ol><li><a href="chapter.xhtml">${escapeXml(title)}</a></li></ol></nav></body></html>`
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc"><ol>${navItems}</ol></nav></body></html>`
   );
   return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+function decodeXml(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function escapeXml(s: string): string {

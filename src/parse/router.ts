@@ -50,6 +50,7 @@ import { chunkText } from '../convert/emit.js';
 import { parseOdfBuffer } from './odf.js';
 import { parseRtf } from './rtf.js';
 import { parseEpub } from './epub.js';
+import { parseFb2 } from './fb2.js';
 import { buildParsedCanonical } from '../ir/projections.js';
 import { contentBlocksToFlow } from '../ir/projections.js';
 
@@ -350,6 +351,20 @@ export async function parseDocument(
 
     if (format === 'epub') {
       const parsedCanon = await parseEpub(buf!);
+      return canonicalResult(parsedCanon, filePath, output);
+    }
+
+    if (format === 'fb2') {
+      const raw = stripBom(
+        filePath != null
+          ? await readTextFile(filePath)
+          : buf
+            ? buf.toString('utf8')
+            : typeof input === 'string'
+              ? input
+              : ''
+      );
+      const parsedCanon = parseFb2(raw);
       return canonicalResult(parsedCanon, filePath, output);
     }
 

@@ -76,7 +76,7 @@ Paragraph with **bold** and *italic*.
 });
 ```
 
-Same shape works with `type: 'odt' | 'rtf' | 'epub' | 'pptx'`. Markdown `>` blockquotes round-trip for docx/odt/rtf/epub (durable quote styles / markers).
+Same shape works with `type: 'odt' | 'rtf' | 'epub' | 'fb2' | 'pptx'`. Markdown `>` blockquotes round-trip for docx/odt/rtf/epub (durable quote styles / markers). EPUB and FB2: a level-1 heading starts a chapter (EPUB spine item, FB2 top-level section). Pass `title` for the book title.
 
 **Typed hosts** can pass `blocks: ContentBlock[]` instead of `format` + `content`.
 
@@ -118,10 +118,11 @@ await editDocument(path, {
 Use `includeNotes: true` only when notes are intended edit targets. Charts,
 SmartArt, adding shapes, and adding slides via edit are not supported.
 
-## ODT / RTF / EPUB edits
+## ODT / RTF / EPUB / FB2 edits
 
-- `type:'odt'|'rtf'|'epub', op:'replace'` performs surgical text replacement.
-- EPUB accepts `chapter` (one-based spine index or resolved XHTML path).
+- `type:'odt'|'rtf'|'epub'|'fb2', op:'replace'` performs surgical text replacement.
+- EPUB accepts `chapter` (one-based spine index or resolved XHTML path). Write and flow rewrite split the book on level-1 headings.
+- FB2 accepts `section` (one-based top-level section, same order as `structured.chapters`). Cover binaries are not edited. Flow rewrite regenerates FictionBook XML from the flow blocks.
 - RTF v1 edits body paragraphs and intentionally excludes fields/tables/binary destinations.
 - Warnings such as `ODF_BASIC_PARSE`, `RTF_BASIC_PARSE`, or `EPUB_SPINE_PARSE` mean limited fidelity on exotic markup; surgical/rewrite edit still applies to the supported text model.
 - For structural changes, use explicit flow rewrite:

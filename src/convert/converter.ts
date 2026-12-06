@@ -33,6 +33,7 @@ import { allowedConvertTargets } from '../adapters/registry.js';
 import { contentBlocksToFlow } from '../ir/projections.js';
 import { emitRtfFromFlow } from '../parse/rtf.js';
 import { emitEpubFromFlow } from '../parse/epub.js';
+import { emitFb2FromFlow } from '../parse/fb2.js';
 import { writeDocxFromBlocks } from '../write/docx-structured.js';
 import { writeOdtFromBlocks } from '../write/odt.js';
 
@@ -47,6 +48,7 @@ const FORMAT_MAP: Record<string, ConvertFormat | 'text'> = {
   pdf: 'pdf',
   rtf: 'rtf',
   epub: 'epub',
+  fb2: 'fb2',
   docx: 'docx',
   odt: 'odt',
   ods: 'ods',
@@ -129,17 +131,27 @@ function blocksOf(parsed: DocumentResult): ContentBlock[] | undefined {
   return Array.isArray(blocks) ? blocks : undefined;
 }
 
+function isFlowFileTarget(
+  dest: string
+): dest is 'rtf' | 'epub' | 'docx' | 'odt' | 'fb2' {
+  return dest === 'rtf' || dest === 'epub' || dest === 'docx' || dest === 'odt' || dest === 'fb2';
+}
+
 async function emitBinaryFlow(
   blocks: ContentBlock[],
-  dest: 'rtf' | 'epub' | 'docx' | 'odt',
-  messages: ConvertResult['messages']
+  dest: 'rtf' | 'epub' | 'docx' | 'odt' | 'fb2',
+  messages: ConvertResult['messages'],
+  title?: string
 ): Promise<ConvertResult> {
   const flow = contentBlocksToFlow(blocks);
   if (dest === 'rtf') {
     return { value: emitRtfFromFlow(flow), messages, format: 'rtf' };
   }
   if (dest === 'epub') {
-    return { value: await emitEpubFromFlow(flow), messages, format: 'epub' };
+    return { value: await emitEpubFromFlow(flow, title), messages, format: 'epub' };
+  }
+  if (dest === 'fb2') {
+    return { value: emitFb2FromFlow(flow, title), messages, format: 'fb2' };
   }
   if (dest === 'docx') {
     return { value: await writeDocxFromBlocks(flow), messages, format: 'docx' };
@@ -151,7 +163,8 @@ function emitRich(
   blocks: ContentBlock[],
   dest: ConvertFormat | 'text',
   messages: ConvertResult['messages'],
-  plainFallback: string
+  plainFallback: string,
+  title?: string
 ): ConvertResult | Promise<ConvertResult> {
   if (dest === 'md') {
     return { value: emitMarkdownFromBlocks(blocks), messages, format: 'md' };
@@ -172,8 +185,8 @@ function emitRich(
       .join('\n');
     return { value: csv, messages, format: 'csv' };
   }
-  if (dest === 'rtf' || dest === 'epub' || dest === 'docx' || dest === 'odt') {
-    return emitBinaryFlow(blocks, dest, messages);
+  if (isFlowFileTarget(dest)) {
+    return emitBinaryFlow(blocks, dest, messages, title);
   }
   throw new DocumentError('UNSUPPORTED_FORMAT', `Unsupported convert target: ${dest}`);
 }
@@ -219,19 +232,19 @@ async function emitFromParsed(
       return { value: csvText, messages, format: 'csv' };
     }
     const blocks = blocksFromCsvRows(rows);
-    if (dest === 'md' || dest === 'html' || dest === 'rtf' || dest === 'epub' || dest === 'docx' || dest === 'odt') {
+    if (dest === 'md' || dest === 'html' || isFlowFileTarget(dest)) {
       const rich = emitRich(blocks, dest, messages, csvText);
       return rich instanceof Promise ? rich : rich;
     }
     return emitFromPlain(csvText, dest, messages);
   }
 
-  if (format === 'docx' || format === 'odt' || format === 'rtf' || format === 'epub') {
-    const structured = parsed.structured as DocxStructured;
+  if (format === 'docx' || format === 'odt' || format === 'rtf' || format === 'epub' || format === 'fb2') {
+    const structured = parsed.structured as DocxStructured & { title?: string };
     const blocks = structured.blocks ?? [];
     const plain = (structured.paragraphs ?? []).join('\n\n');
     if (blocks.length) {
-      const rich = emitRich(blocks, dest, messages, plain);
+      const rich = emitRich(blocks, dest, messages, plain, structured.title);
       return rich instanceof Promise ? rich : rich;
     }
     return emitFromParagraphs(structured.paragraphs ?? paragraphsOf(parsed), dest, messages);
@@ -322,7 +335,7 @@ function emitFromParagraphs(
     const csv = paragraphs.map((line) => csvEscapeCell(line)).join('\n');
     return { value: csv, messages, format: 'csv' };
   }
-  if (dest === 'rtf' || dest === 'epub' || dest === 'docx' || dest === 'odt') {
+  if (isFlowFileTarget(dest)) {
     const blocks: ContentBlock[] = paragraphs.map((p) => ({
       type: 'paragraph',
       runs: [{ text: p }],

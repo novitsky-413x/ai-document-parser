@@ -390,6 +390,18 @@ describe('capabilities conformance', () => {
     await writeDocument(epub, { type: 'epub', content: 'Hello epub' });
     fixtures.epub = epub;
 
+    const fb2 = path.join(dir, 'cap.fb2');
+    await writeDocument(fb2, { type: 'fb2', content: 'Hello fb2', title: 'Cap' });
+    fixtures.fb2 = fb2;
+
+    const pptx = path.join(dir, 'cap.pptx');
+    await writeDocument(pptx, { type: 'pptx', content: 'Hello pptx' });
+    fixtures.pptx = pptx;
+
+    const xls = path.join(dir, 'cap.xls');
+    await writeDocument(xls, { type: 'xls', sheets: { S1: [['a', 'b']] } });
+    fixtures.xls = xls;
+
     const md = path.join(dir, 'cap.md');
     writeFileSync(md, '# Head\n\nBody text', 'utf8');
     fixtures.md = md;

@@ -21,6 +21,7 @@ export type DetectedFormat =
   | 'odp'
   | 'rtf'
   | 'epub'
+  | 'fb2'
   | 'image'
   | 'unknown';
 
@@ -41,7 +42,7 @@ const EXT_MAP: Record<string, DetectedFormat> = {
   '.odp': 'odp',
   '.rtf': 'rtf',
   '.epub': 'epub',
-  '.fb2': 'html',
+  '.fb2': 'fb2',
   '.png': 'image',
   '.jpg': 'image',
   '.jpeg': 'image',
@@ -68,6 +69,7 @@ export function formatFromExt(filePath: string | undefined): DetectedFormat | nu
 
 function detectTextFormat(sample: string): DetectedFormat {
   const trimmed = sample.trimStart();
+  if (/<FictionBook\b/i.test(sample)) return 'fb2';
   if (/^\s*</.test(trimmed)) return 'html';
   if (/^#{1,6}\s/.test(trimmed)) return 'md';
   if (/^[\w-]+,[\w-]+(?:,[\w-]+)+\s*$/m.test(sample.slice(0, 400)) && !trimmed.startsWith('<'))
@@ -152,9 +154,10 @@ export function detectFormatFromBuffer(buf: Buffer): DetectedFormat | null {
     return 'doc';
   }
   if (buf.length === 0) return null;
-  const sample = stripBom(buf.slice(0, 200).toString('utf8'));
-  if (/^\s*\{\\rtf/i.test(sample)) return 'rtf';
-  return detectTextFormat(sample);
+  const head = stripBom(buf.slice(0, 1500).toString('utf8'));
+  if (/<FictionBook\b/i.test(head)) return 'fb2';
+  if (/^\s*\{\\rtf/i.test(head)) return 'rtf';
+  return detectTextFormat(head.slice(0, 200));
 }
 
 /**
@@ -196,9 +199,10 @@ function hasSlidePart(zip: JSZip): boolean {
 
 /** Detect format for a raw string that is not a filesystem path. */
 export function detectFormatFromText(text: string): DetectedFormat {
-  const sample = stripBom(text).slice(0, 200);
+  const sample = stripBom(text).slice(0, 1500);
+  if (/<FictionBook\b/i.test(sample)) return 'fb2';
   if (/^\s*\{\\rtf/i.test(sample)) return 'rtf';
-  return detectTextFormat(sample);
+  return detectTextFormat(sample.slice(0, 200));
 }
 
 export function assertSupportedParse(format: string): void {

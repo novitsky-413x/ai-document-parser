@@ -3,7 +3,8 @@
 TypeScript library for **parse / convert / edit / write** of office documents — built for AI agents and Node apps.
 
 - **MIT** license
-- Surgical **DOCX** / spreadsheet edit without full regeneration
+- Surgical **DOCX** / spreadsheet / EPUB / FB2 edit without full regeneration
+- EPUB and FB2: a level-1 heading is a chapter; flow formats convert to and from both
 - Permissive dependencies only (see [LICENSES.md](LICENSES.md))
 
 ## Install

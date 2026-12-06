@@ -10,6 +10,7 @@ export type ConvertFormat =
   | 'csv'
   | 'rtf'
   | 'epub'
+  | 'fb2'
   | 'text'
   | 'chunks'
   | 'pdf'
@@ -306,6 +307,16 @@ export type EditEpubOp = {
   chapter?: number | string;
 };
 
+export type EditFb2Op = {
+  type: 'fb2';
+  op: 'replace';
+  oldString: string;
+  newString: string;
+  replaceAll?: boolean;
+  /** One-based top-level section index (the same order as structured `chapters`). */
+  section?: number;
+};
+
 export type EditRtfOp = {
   type: 'rtf';
   op: 'replace';
@@ -340,6 +351,7 @@ export type EditDocumentOp =
   | EditPptxOp
   | EditOdtOp
   | EditEpubOp
+  | EditFb2Op
   | EditRtfOp
   | EditFlowOp;
 
@@ -363,7 +375,7 @@ export type PptxThemeId = 'office' | 'ocean' | 'slate';
 /**
  * Create-from-scratch input.
  *
- * For flow formats (docx / odt / rtf / epub), exactly one of:
+ * For flow formats (docx / odt / rtf / epub / fb2), exactly one of:
  * - `content` only → **plain** paragraphs (one line / array entry = one paragraph; MD markers are literal)
  * - `blocks` → structured {@link ContentBlock}s
  * - `format: 'markdown' | 'html'` + `content` → parse markup then emit rich OOXML / ODF / RTF / EPUB / PPTX
@@ -391,6 +403,14 @@ export type WriteDocumentInput =
   | { type: 'epub'; blocks: ContentBlock[]; title?: string }
   | {
       type: 'epub';
+      format: WriteMarkupFormat;
+      content: string;
+      title?: string;
+    }
+  | { type: 'fb2'; content: string | string[]; title?: string }
+  | { type: 'fb2'; blocks: ContentBlock[]; title?: string }
+  | {
+      type: 'fb2';
       format: WriteMarkupFormat;
       content: string;
       title?: string;

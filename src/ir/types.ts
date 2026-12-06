@@ -32,11 +32,26 @@ export type CanonicalTableCell = {
   rowspan?: number;
 };
 
+export type FlowChapter = {
+  /** One-based chapter or top-level section index. */
+  index: number;
+  title: string;
+  /** EPUB spine path. Absent for FB2, whose chapters are heading sections. */
+  href?: string;
+};
+
 export type CanonicalFlowDocument = {
   kind: 'flow';
   format: string;
   blocks: CanonicalFlowBlock[];
   raw?: string;
+  /** Book title (EPUB dc:title, FB2 book-title) when the file has one. */
+  title?: string;
+  /**
+   * EPUB spine items, or FB2 top-level sections. Present so an agent can
+   * target `chapter` / `section` on a surgical edit.
+   */
+  chapters?: FlowChapter[];
 };
 
 export type CanonicalCellValue = string | number | boolean | null;
@@ -97,6 +112,7 @@ export type ConvertTarget =
   | 'odt'
   | 'rtf'
   | 'epub'
+  | 'fb2'
   | 'ods'
   | 'xlsx'
   | 'odp'

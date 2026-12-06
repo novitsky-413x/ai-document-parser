@@ -176,6 +176,8 @@ export function canonicalToStructured(doc: CanonicalDocument): Record<string, un
       paragraphs: flattenFlowBlocks(doc.blocks),
       blocks,
       ...(doc.raw != null ? { raw: doc.raw } : {}),
+      ...(doc.title ? { title: doc.title } : {}),
+      ...(doc.chapters?.length ? { chapters: doc.chapters } : {}),
     };
   }
   if (doc.kind === 'workbook') {

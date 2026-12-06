@@ -2,12 +2,24 @@ import { DocumentError } from '../utils/errors.js';
 import type { AdapterCapabilities, ConvertTarget } from '../ir/types.js';
 import { CORE_PARSE_FORMATS } from '../parse/formats.js';
 
+const FLOW_CONVERT: ConvertTarget[] = [
+  'md',
+  'html',
+  'text',
+  'chunks',
+  'docx',
+  'odt',
+  'rtf',
+  'epub',
+  'fb2',
+];
+
 const CONVERT_MATRIX: Record<string, ConvertTarget[]> = {
-  docx: ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'],
-  doc: ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'],
-  md: ['md', 'html', 'text', 'chunks', 'csv', 'docx', 'odt', 'rtf', 'epub'],
-  html: ['md', 'html', 'text', 'chunks', 'csv', 'docx', 'odt', 'rtf', 'epub'],
-  csv: ['md', 'html', 'text', 'chunks', 'csv', 'docx', 'odt', 'rtf', 'epub'],
+  docx: FLOW_CONVERT,
+  doc: FLOW_CONVERT,
+  md: ['csv', ...FLOW_CONVERT],
+  html: ['csv', ...FLOW_CONVERT],
+  csv: ['csv', ...FLOW_CONVERT],
   pdf: ['md', 'html', 'text', 'chunks'],
   image: ['md', 'html', 'text', 'chunks'],
   xlsx: ['csv', 'md', 'html', 'text', 'chunks'],
@@ -15,9 +27,10 @@ const CONVERT_MATRIX: Record<string, ConvertTarget[]> = {
   ods: ['csv', 'md', 'html', 'text', 'chunks'],
   pptx: ['md', 'html', 'text', 'chunks'],
   odp: ['md', 'html', 'text', 'chunks'],
-  odt: ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'],
-  rtf: ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'],
-  epub: ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'],
+  odt: FLOW_CONVERT,
+  rtf: FLOW_CONVERT,
+  epub: FLOW_CONVERT,
+  fb2: FLOW_CONVERT,
 };
 
 const KIND_MAP: Record<string, AdapterCapabilities['kind']> = {
@@ -31,6 +44,7 @@ const KIND_MAP: Record<string, AdapterCapabilities['kind']> = {
   odt: 'flow',
   rtf: 'flow',
   epub: 'flow',
+  fb2: 'flow',
   xlsx: 'workbook',
   xls: 'workbook',
   ods: 'workbook',
@@ -38,9 +52,9 @@ const KIND_MAP: Record<string, AdapterCapabilities['kind']> = {
   odp: 'presentation',
 };
 
-const WRITE_FORMATS = new Set(['docx', 'xlsx', 'xls', 'pdf', 'odt', 'rtf', 'epub', 'pptx']);
+const WRITE_FORMATS = new Set(['docx', 'xlsx', 'xls', 'pdf', 'odt', 'rtf', 'epub', 'fb2', 'pptx']);
 /** Rich create (blocks / markdown / html) for flow / presentation writers. */
-const RICH_WRITE_FORMATS = new Set(['docx', 'odt', 'rtf', 'epub', 'pptx']);
+const RICH_WRITE_FORMATS = new Set(['docx', 'odt', 'rtf', 'epub', 'fb2', 'pptx']);
 const EDIT_CAPABILITIES: Record<
   string,
   Pick<AdapterCapabilities, 'editModes' | 'editOps'>
@@ -62,6 +76,10 @@ const EDIT_CAPABILITIES: Record<
     editOps: ['replace', 'rewrite'],
   },
   epub: {
+    editModes: ['surgical', 'rewrite'],
+    editOps: ['replace', 'rewrite'],
+  },
+  fb2: {
     editModes: ['surgical', 'rewrite'],
     editOps: ['replace', 'rewrite'],
   },
@@ -102,7 +120,7 @@ export function assertConvertAllowed(sourceFormat: string, target: ConvertTarget
   if (!allowed.includes(target)) {
     const presentationHint =
       sourceFormat === 'pptx' || sourceFormat === 'odp'
-        ? ' Presentation→docx/odt/rtf/epub is unsupported by design.'
+        ? ' Presentation→docx/odt/rtf/epub/fb2 is unsupported by design.'
         : '';
     throw new DocumentError(
       'UNSUPPORTED_FORMAT',
@@ -118,5 +136,5 @@ export function semanticConvertAllowed(
   if (target === 'text' || target === 'chunks') return true;
   if (sourceKind === 'workbook') return ['csv', 'md', 'html', 'text', 'chunks'].includes(target);
   if (sourceKind === 'presentation') return ['md', 'html', 'text', 'chunks'].includes(target);
-  return ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub'].includes(target);
+  return ['md', 'html', 'text', 'chunks', 'docx', 'odt', 'rtf', 'epub', 'fb2'].includes(target);
 }

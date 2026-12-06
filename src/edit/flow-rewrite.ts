@@ -16,6 +16,7 @@ const FLOW_EXTENSIONS = new Set([
   '.odt',
   '.rtf',
   '.epub',
+  '.fb2',
   '.md',
   '.markdown',
   '.html',
@@ -125,6 +126,10 @@ async function writeBlocksToOriginalFormat(
   }
   if (ext === '.epub') {
     await writeDocument(filePath, { type: 'epub', blocks });
+    return;
+  }
+  if (ext === '.fb2') {
+    await writeDocument(filePath, { type: 'fb2', blocks });
     return;
   }
   throw new DocumentError(

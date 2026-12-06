@@ -39,7 +39,7 @@ type OcrOptions = {
 
 Returns `DocumentResult` with `format`, `text`, `charCount`, optional `structured` / `ast` / `chunks` / `warnings`.
 
-**Core formats:** `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `md`, `html`, `csv`, legacy `doc`, `odt`, `ods`, `odp`, `rtf`, `epub`, raster `image` (`png`/`jpg`/`tiff`/`gif`/`webp`/`bmp`).
+**Core formats:** `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `md`, `html`, `csv`, legacy `doc`, `odt`, `ods`, `odp`, `rtf`, `epub`, `fb2`, raster `image` (`png`/`jpg`/`tiff`/`gif`/`webp`/`bmp`).
 
 **Structured contracts (for edit / agent tools):**
 
@@ -81,15 +81,15 @@ For **md/html**, rich sources emit from `blocks` (structure preserved):
 | md → md | **passthrough** of original file text |
 | pdf / legacy doc | plain text only (no reliable structure) |
 
-Supported `to`: `'md' | 'html' | 'csv' | 'text' | 'chunks' | 'rtf' | 'epub' | 'docx' | 'odt'`
+Supported `to`: `'md' | 'html' | 'csv' | 'text' | 'chunks' | 'rtf' | 'epub' | 'fb2' | 'docx' | 'odt'`
 
 | Source | Allowed targets |
 |--------|----------------|
-| docx / doc / odt / rtf / epub | md, html, text, chunks, docx, odt, rtf, epub |
+| docx / doc / odt / rtf / epub / fb2 | md, html, text, chunks, docx, odt, rtf, epub, fb2 |
 | xlsx / xls / ods | csv, md, html, text, chunks |
-| pptx / odp | md, html, text, chunks (**not** docx/odt/rtf/epub — by design) |
+| pptx / odp | md, html, text, chunks (**not** docx/odt/rtf/epub/fb2 — by design) |
 | pdf | md, html, text, chunks (plain) |
-| md / html / csv | md, html, text, csv, chunks, docx, odt, rtf, epub |
+| md / html / csv | md, html, text, csv, chunks, docx, odt, rtf, epub, fb2 |
 
 Not supported as convert **targets** (by design): `'pdf'` (use `writeDocument` for plain-text PDF) and `'pptx'` (create with `writeDocument({ type: 'pptx', … })`). Convert **from** pptx/odp never yields Office flow binaries (`pptx→docx` is rejected with `UNSUPPORTED_FORMAT`).
 
@@ -128,7 +128,8 @@ was patched (`surgical`) or regenerated (`rewrite`).
 // ODT / RTF text replace
 { type: 'odt' | 'rtf', op: 'replace', oldString, newString, replaceAll?: boolean }
 
-// EPUB spine XHTML replace; chapter is one-based or a resolved spine path
+// EPUB spine XHTML replace; chapter is one-based or a resolved spine path.
+// A level-1 heading is one spine chapter (text before the first heading is its own chapter).
 {
   type: 'epub',
   op: 'replace',
@@ -138,7 +139,18 @@ was patched (`surgical`) or regenerated (`rewrite`).
   chapter?: number | string
 }
 
-// Explicit regeneration for docx/odt/rtf/epub/md/html
+// FB2 visible text (paragraphs, titles, verses). section is the 1-based top-level section,
+// the same order as structured.chapters. Binaries are left untouched.
+{
+  type: 'fb2',
+  op: 'replace',
+  oldString,
+  newString,
+  replaceAll?: boolean,
+  section?: number
+}
+
+// Explicit regeneration for docx/odt/rtf/epub/fb2/md/html
 { type: 'flow', op: 'rewrite', format: 'markdown' | 'html', content: string }
 { type: 'flow', op: 'rewrite', blocks: ContentBlock[] }
 { type: 'flow', op: 'replace', oldString, newString, replaceAll?: boolean }
@@ -208,12 +220,12 @@ PPTX: `#` / `##` headings start a new slide; following blocks become body text (
 
 { type: 'xlsx' | 'xls', sheets: Record<string, cell[][]> }
 { type: 'pdf', content: string, title?: string }  // plain text PDF
-{ type: 'odt' | 'rtf' | 'epub' | 'pptx', /* same plain | blocks | format+content as docx */, title?: string, theme?: 'office' | 'ocean' | 'slate' /* pptx only */ }
+{ type: 'odt' | 'rtf' | 'epub' | 'fb2' | 'pptx', /* same plain | blocks | format+content as docx */, title?: string, theme?: 'office' | 'ocean' | 'slate' /* pptx only */ }
 ```
 
 `WriteResult` includes `summary.mode` (`'plain' | 'blocks' | 'markdown' | 'html'`) and optional `warnings` (e.g. `PLAIN_WRITE_IGNORED_MARKUP` when plain `content` looks like markdown structure, `HTML_STYLE_IGNORED` when HTML CSS could not be applied).
 
-`getCapabilities()` sets `writeModes: ['plain','blocks','markdown','html']` for docx/odt/rtf/epub/pptx (spreadsheets/PDF: `['plain']` only).
+`getCapabilities()` sets `writeModes: ['plain','blocks','markdown','html']` for docx/odt/rtf/epub/fb2/pptx (spreadsheets/PDF: `['plain']` only). EPUB and FB2 split on level-1 headings: each heading is a spine chapter or a top-level FictionBook section. `title` is the book title (`dc:title` / `book-title`), not an extra chapter.
 
 Advanced: `writeDocxFromBlocks` / `writeOdtFromBlocks` / `writePptxFromBlocks` are exported for hosts that already hold canonical flow blocks.
 

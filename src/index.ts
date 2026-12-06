@@ -24,6 +24,7 @@ export {
   editPptxText,
   editOdtText,
   editEpubText,
+  editFb2Text,
   editRtfText,
   editFlowDocument,
 } from './edit/index.js';
