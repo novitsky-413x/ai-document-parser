@@ -4,7 +4,13 @@ import path from 'node:path';
 import * as XLSX from '@e965/xlsx';
 import JSZip from 'jszip';
 import { DocumentError } from '../utils/errors.js';
-import { assertMaxSpreadsheetCells } from '../utils/limits.js';
+import {
+  assertMaxBytes,
+  assertMaxSpreadsheetCells,
+  DEFAULT_LIMITS,
+  type ResourceLimits,
+} from '../utils/limits.js';
+import { readFileLimited } from '../utils/zip.js';
 import { ensureParentDir, writeFileAtomic } from '../utils/paths.js';
 import { csvEscapeCell } from '../utils/text.js';
 import { decodeXmlEntities, escapeXml } from '../utils/xml.js';
@@ -352,28 +358,34 @@ export async function updateSpreadsheetCells(
   return { message: `Updated ${count} cell(s) in ${filePath}`, changes: count };
 }
 
-export function readSpreadsheetStructured(filePath: string): SpreadsheetStructured {
+export function readSpreadsheetStructured(
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): SpreadsheetStructured {
   const buf = readFileSync(filePath);
-  return readSpreadsheetStructuredFromBuffer(buf, formatFor(filePath));
+  return readSpreadsheetStructuredFromBuffer(buf, formatFor(filePath), limits);
 }
 
 export async function readSpreadsheetStructuredAsync(
-  filePath: string
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
 ): Promise<SpreadsheetStructured> {
-  const buf = await readFile(filePath);
-  return readSpreadsheetStructuredFromBuffer(buf, formatFor(filePath));
+  const buf = await readFileLimited(filePath, limits);
+  return readSpreadsheetStructuredFromBuffer(buf, formatFor(filePath), limits);
 }
 
 export function readSpreadsheetStructuredFromBuffer(
   buf: Buffer,
-  format: 'xlsx' | 'xls' | 'ods' = 'xlsx'
+  format: 'xlsx' | 'xls' | 'ods' = 'xlsx',
+  limits: ResourceLimits = DEFAULT_LIMITS
 ): SpreadsheetStructured {
+  assertMaxBytes(buf.length, limits.maxFileBytes);
   const wb = XLSX.read(buf, { type: 'buffer' });
   const sheets: SheetGrid = {};
   for (const name of wb.SheetNames) {
     const grid = sheetToGrid(wb.Sheets[name]);
     const cells = grid.reduce((n, row) => n + row.length, 0);
-    assertMaxSpreadsheetCells(cells);
+    assertMaxSpreadsheetCells(cells, limits.maxSpreadsheetCells);
     sheets[name] = grid;
   }
   return { format, sheets };

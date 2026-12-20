@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ContentBlock, DocumentWarning, OcrOptions } from '../types.js';
 import { emitMarkdownFromBlocks, flattenBlocksToParagraphs } from '../convert/blocks.js';
 import { ocrImageFile, ocrUsedMessage } from './pdf-ocr.js';
+import { checkParseAbort, type ParseControl } from './parse-control.js';
 import { normalizeOcrOptions } from './ocr-options.js';
 import { linesToBlocks, wordsToLines } from './pdf-structure.js';
 
@@ -18,8 +19,10 @@ export interface ImageExtractResult {
 /** OCR a raster image with the same Tesseract runtime as scanned PDFs. */
 export async function extractImageText(
   input: string | Buffer,
-  ocr?: boolean | OcrOptions
+  ocr?: boolean | OcrOptions,
+  control: ParseControl = {}
 ): Promise<ImageExtractResult> {
+  checkParseAbort(control.signal);
   const options = normalizeOcrOptions(ocr);
   let imagePath = typeof input === 'string' ? input : '';
   let tmpDir: string | undefined;
@@ -36,9 +39,9 @@ export async function extractImageText(
     if (!imagePath) {
       tmpDir = await mkdtemp(path.join(os.tmpdir(), 'adp-img-ocr-'));
       imagePath = path.join(tmpDir, 'input.bin');
-      await writeFile(imagePath, input);
+      await writeFile(imagePath, input, { signal: control.signal });
     }
-    const recognized = await ocrImageFile(imagePath, ocr);
+    const recognized = await ocrImageFile(imagePath, ocr, {}, control);
     const warnings: DocumentWarning[] = [];
     for (const warning of recognized.warnings) warnings.push(warning);
     const blocked = warnings.some(
@@ -65,6 +68,9 @@ export async function extractImageText(
       paragraphs: flattenBlocksToParagraphs(structured.blocks),
       warnings,
     };
+  } catch (error) {
+    checkParseAbort(control.signal);
+    throw error;
   } finally {
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
   }

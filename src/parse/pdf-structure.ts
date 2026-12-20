@@ -174,6 +174,7 @@ function joinHyphens(lines: PdfLine[]): PdfLine[] {
     const cont = line.text.trim();
     if (
       prev &&
+      prev.page === line.page &&
       /[A-Za-z\u0410-\u042F\u0430-\u044F\u0401\u0451]-$/.test(prev.text) &&
       /^[a-z\u0430-\u044F\u0451]/.test(cont) &&
       !HEADING_RE.test(cont)
@@ -297,6 +298,7 @@ function emitLine(blocks: ContentBlock[], raw: string, tall: boolean): void {
 
 export function linesToBlocks(lines: PdfLine[]): {
   blocks: ContentBlock[];
+  blocksByPage: Map<number, ContentBlock[]>;
   warnings: DocumentWarning[];
 } {
   const warnings: DocumentWarning[] = [];
@@ -306,6 +308,13 @@ export function linesToBlocks(lines: PdfLine[]): {
   const med = median(cleaned.map((line) => line.height).filter((height) => height > 0));
   const gapLimit = medianSamePageGap(cleaned) * 1.6;
   const blocks: ContentBlock[] = [];
+  const blocksByPage = new Map<number, ContentBlock[]>();
+  const pushPageBlock = (page: number, block: ContentBlock): void => {
+    blocks.push(block);
+    const list = blocksByPage.get(page);
+    if (list) list.push(block);
+    else blocksByPage.set(page, [block]);
+  };
   let tableUsed = false;
   let i = 0;
   let pendingList = false;
@@ -323,6 +332,7 @@ export function linesToBlocks(lines: PdfLine[]): {
       return;
     }
     const text = buf.text.trim();
+    const page = buf.page;
     const words = text.split(/\s+/).length;
     const tall =
       buf.height > med * 1.85 &&
@@ -332,7 +342,7 @@ export function linesToBlocks(lines: PdfLine[]): {
     const asList = buf.list;
     buf = null;
     if (asList) {
-      blocks.push({
+      pushPageBlock(page, {
         type: 'list_item',
         level: 0,
         ordered: false,
@@ -340,7 +350,9 @@ export function linesToBlocks(lines: PdfLine[]): {
       });
       return;
     }
-    emitLine(blocks, text, tall);
+    const emitted: ContentBlock[] = [];
+    emitLine(emitted, text, tall);
+    for (const block of emitted) pushPageBlock(page, block);
   };
 
   const take = (line: PdfLine, asList: boolean): void => {
@@ -388,7 +400,7 @@ export function linesToBlocks(lines: PdfLine[]): {
           while (copy.length < width) copy.push('');
           return copy;
         });
-        blocks.push({ type: 'table', rows: norm });
+        pushPageBlock(line.page, { type: 'table', rows: norm });
         tableUsed = true;
         i = k;
         continue;
@@ -422,8 +434,8 @@ export function linesToBlocks(lines: PdfLine[]): {
     warnings.push({
       code: 'PDF_TABLE_HEURISTIC',
       message:
-        'Таблицы PDF собраны по большим промежуткам между словами и могут расходиться с формой (журналы, акты). Сверьте с оригиналом.',
+        'PDF tables were inferred from large horizontal word gaps and may differ from the original layout; verify against the source document.',
     });
   }
-  return { blocks, warnings };
+  return { blocks, blocksByPage, warnings };
 }

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { checkParseAbort, reportParseProgress, type ParseControl } from './parse-control.js';
 import type {
   DocumentWarning,
   OcrOptions,
@@ -41,8 +41,6 @@ export { PDF_OCR_PAGE_CAP, DEFAULT_OCR_LANGUAGES, normalizeOcrOptions } from './
 export { resolveOcrRuntime, ocrProcessEnv, listInstalledOcrLanguages } from './ocr-runtime.js';
 export type { OcrRuntime } from '../types.js';
 
-const execFileAsync = promisify(execFile);
-
 export interface OcrPagesResult {
   words: PdfWord[];
   warnings: DocumentWarning[];
@@ -56,20 +54,34 @@ export interface OcrEngineHooks {
   run?: OcrCommandRunner;
   existsSync?: (filePath: string) => boolean;
   resolveRuntime?: (input?: ResolveOcrRuntimeOptions) => OcrRuntime;
+  /** A streaming caller can memoize this probe for its unchanged OCR settings. */
+  cacheLanguageProbe?: (probe: () => Promise<DocumentWarning | undefined>) => Promise<DocumentWarning | undefined>;
 }
 
-const defaultRun: OcrCommandRunner = async (cmd, args, env, timeout) => {
-  const out = await execFileAsync(cmd, args, {
-    encoding: 'utf8',
-    env,
-    timeout,
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  if (typeof out === 'string') return { stdout: out, stderr: '' };
-  return {
-    stdout: typeof out.stdout === 'string' ? out.stdout : '',
-    stderr: typeof out.stderr === 'string' ? out.stderr : '',
-  };
+const defaultRun: OcrCommandRunner = async (cmd, args, env, timeout, signal) => {
+  checkParseAbort(signal);
+  // execFile can report an abort before the process has released open files.
+  // Wait for close before allowing the caller to remove the work directory.
+  let closed: Promise<void> | undefined;
+  try {
+    return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile(cmd, args, {
+        encoding: 'utf8',
+        env,
+        timeout,
+        signal,
+        killSignal: 'SIGKILL',
+        maxBuffer: 16 * 1024 * 1024,
+      }, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout, stderr });
+      });
+      closed = new Promise((done) => { child.once('close', () => done()); });
+    });
+  } finally {
+    await closed;
+    checkParseAbort(signal);
+  }
 };
 
 function uniqueSorted(pages: number[]): number[] {
@@ -135,7 +147,7 @@ export function createTesseractOcrProvider(hooks: OcrEngineHooks = {}): OcrProvi
   return {
     async recognize(request: OcrRecognizeRequest): Promise<OcrRecognizeResult> {
       const env = ocrProcessEnv(request.runtime);
-      const out = await run(request.runtime.bin, tesseractRecognizeArgs(request), env, request.timeoutMs);
+      const out = await run(request.runtime.bin, tesseractRecognizeArgs(request), env, request.timeoutMs, request.signal);
       return { words: tsvToWords(out.stdout, request.page) };
     },
   };
@@ -146,11 +158,13 @@ export const tesseractOcrProvider: OcrProvider = createTesseractOcrProvider();
 async function checkRequestedLanguages(
   runtime: OcrRuntime,
   options: ResolvedOcrOptions,
-  hooks: OcrEngineHooks
+  hooks: OcrEngineHooks,
+  signal?: AbortSignal
 ): Promise<DocumentWarning | undefined> {
   const run = hooks.run ?? defaultRun;
   const exists = hooks.existsSync ?? existsSync;
-  const listed = await listInstalledOcrLanguages(runtime, run, options.timeoutMs);
+  const listed = await listInstalledOcrLanguages(runtime, run, options.timeoutMs, signal);
+  checkParseAbort(signal);
   let installed = listed.languages;
   if (!installed.length && runtime.tessdataDir) {
     installed = options.languages.filter((lang) =>
@@ -171,7 +185,8 @@ async function rasterizePdfPage(
   tmp: string,
   options: ResolvedOcrOptions,
   runtime: OcrRuntime,
-  hooks: OcrEngineHooks
+  hooks: OcrEngineHooks,
+  signal?: AbortSignal
 ): Promise<string> {
   const run = hooks.run ?? defaultRun;
   const exists = hooks.existsSync ?? existsSync;
@@ -181,8 +196,10 @@ async function rasterizePdfPage(
     poppler,
     ['-png', '-r', String(options.dpi), '-f', String(page), '-l', String(page), '-singlefile', pdfPath, base],
     ocrProcessEnv(runtime),
-    DEFAULT_PDFTOPPM_TIMEOUT_MS
+    DEFAULT_PDFTOPPM_TIMEOUT_MS,
+    signal
   );
+  checkParseAbort(signal);
   const img = base + '.png';
   if (!exists(img)) {
     throw new Error('pdftoppm did not create an image for page ' + page);
@@ -194,8 +211,11 @@ export async function ocrPdfPages(
   pdfPath: string,
   pages: number[],
   ocr?: boolean | OcrOptions,
-  hooks: OcrEngineHooks = {}
+  hooks: OcrEngineHooks = {},
+  control: ParseControl = {}
 ): Promise<OcrPagesResult> {
+  const { signal } = control;
+  checkParseAbort(signal);
   const warnings: DocumentWarning[] = [];
   const words: PdfWord[] = [];
   const usedPages: number[] = [];
@@ -215,7 +235,9 @@ export async function ocrPdfPages(
   const usingCustom = Boolean(options.provider);
 
   if (!usingCustom) {
-    const langWarning = await checkRequestedLanguages(runtime, options, hooks);
+    const probe = () => checkRequestedLanguages(runtime, options, hooks, signal);
+    const langWarning = await (hooks.cacheLanguageProbe ? hooks.cacheLanguageProbe(probe) : probe());
+    checkParseAbort(signal);
     if (langWarning) {
       warnings.push(langWarning);
       if (langWarning.code === 'OCR_LANG_MISSING') return { words, warnings, usedPages };
@@ -246,6 +268,7 @@ export async function ocrPdfPages(
       if (!open) throw new Error('PDFium rasterizer is not available');
       pdfium = await open(pdfPath);
     } catch (err) {
+      checkParseAbort(signal);
       pdfiumError = errorMessage(err).slice(0, 300);
       if (mode === 'pdfium') {
         warnings.push({
@@ -265,28 +288,33 @@ export async function ocrPdfPages(
       message: 'PDFium could not render pages (' + pdfiumError + '); pdftoppm was used instead.',
     });
   };
-  const viaPdftoppm = async (page: number): Promise<string> => {
-    const img = await rasterizePdfPage(pdfPath, page, tmp, options, runtime, hooks);
+  const viaPdftoppm = async (page: number, dir: string): Promise<string> => {
+    const img = await rasterizePdfPage(pdfPath, page, dir, options, runtime, hooks, signal);
     noteFallback();
     return img;
   };
 
-  const tmp = await mkdtemp(path.join(os.tmpdir(), 'adp-ocr-'));
+  let tmp: string | undefined;
   try {
-    for (const page of todo) {
+    checkParseAbort(signal);
+    tmp = await mkdtemp(path.join(os.tmpdir(), 'adp-ocr-'));
+    for (const [index, page] of todo.entries()) {
+      checkParseAbort(signal);
       try {
         let img: string;
         if (pdfium) {
           try {
             img = await pdfium.renderPage(page, options.dpi, path.join(tmp, 'page-' + page + '.png'));
           } catch (err) {
+            checkParseAbort(signal);
             if (mode === 'pdfium') throw err;
             pdfiumError = 'page ' + page + ': ' + errorMessage(err).slice(0, 300);
-            img = await viaPdftoppm(page);
+            img = await viaPdftoppm(page, tmp);
           }
         } else {
-          img = await viaPdftoppm(page);
+          img = await viaPdftoppm(page, tmp);
         }
+        checkParseAbort(signal);
         const recognized = await provider.recognize({
           imagePath: img,
           page,
@@ -295,7 +323,9 @@ export async function ocrPdfPages(
           oem: options.oem,
           timeoutMs: options.timeoutMs,
           runtime,
+          signal,
         });
+        checkParseAbort(signal);
         if (recognized.warnings) {
           for (const warning of recognized.warnings) warnings.push(warning);
         }
@@ -305,6 +335,7 @@ export async function ocrPdfPages(
           usedPages.push(page);
         }
       } catch (err) {
+        checkParseAbort(signal);
         if (isMissingBinary(err)) {
           const missingPoppler = mentions(err, 'pdftoppm');
           warnings.push({
@@ -324,10 +355,11 @@ export async function ocrPdfPages(
         });
         // Keep going so a single bad page does not drop the rest.
       }
+      reportParseProgress(control, { phase: 'ocr', page, completed: index + 1, total: todo.length });
     }
   } finally {
-    pdfium?.close();
-    await rm(tmp, { recursive: true, force: true });
+    try { pdfium?.close(); }
+    finally { if (tmp) await rm(tmp, { recursive: true, force: true }); }
   }
   return { words, warnings, usedPages };
 }
@@ -336,11 +368,14 @@ export async function ocrPdfPages(
 export async function ocrImageFile(
   imagePath: string,
   ocr?: boolean | OcrOptions,
-  hooks: OcrEngineHooks = {}
+  hooks: OcrEngineHooks = {},
+  control: ParseControl = {}
 ): Promise<{
   words: PdfWord[];
   warnings: DocumentWarning[];
 }> {
+  const { signal } = control;
+  checkParseAbort(signal);
   const warnings: DocumentWarning[] = [];
   const options = normalizeOcrOptions(ocr);
   if (options.enabled === false) return { words: [], warnings };
@@ -356,7 +391,7 @@ export async function ocrImageFile(
 
   const provider = options.provider ?? createTesseractOcrProvider(hooks);
   if (!options.provider) {
-    const langWarning = await checkRequestedLanguages(runtime, options, hooks);
+    const langWarning = await checkRequestedLanguages(runtime, options, hooks, signal);
     if (langWarning) {
       warnings.push(langWarning);
       if (langWarning.code === 'OCR_LANG_MISSING') return { words: [], warnings };
@@ -372,12 +407,16 @@ export async function ocrImageFile(
       oem: options.oem,
       timeoutMs: options.timeoutMs,
       runtime,
+      signal,
     });
+    checkParseAbort(signal);
     if (recognized.warnings) {
       for (const warning of recognized.warnings) warnings.push(warning);
     }
+    reportParseProgress(control, { phase: 'ocr', page: 1, completed: 1, total: 1 });
     return { words: recognized.words as PdfWord[], warnings };
   } catch (err) {
+    checkParseAbort(signal);
     if (isMissingBinary(err)) {
       warnings.push({
         code: 'IMAGE_OCR_UNAVAILABLE',

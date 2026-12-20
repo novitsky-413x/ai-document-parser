@@ -16,6 +16,7 @@ export const CORE_PARSE_FORMATS = [
   'md',
   'html',
   'csv',
+  'tsv',
   'doc',
   'pptx',
   'odt',
@@ -24,6 +25,7 @@ export const CORE_PARSE_FORMATS = [
   'rtf',
   'epub',
   'fb2',
+  'eml',
   'image',
 ] as const;
 
@@ -32,4 +34,4 @@ export type CoreParseFormat = (typeof CORE_PARSE_FORMATS)[number];
 export const CORE_PARSE_FORMAT_SET = new Set<string>(CORE_PARSE_FORMATS);
 
 export const CORE_FORMATS_HELP =
-  'docx, xlsx, xls, pptx, pdf, md, html, csv, legacy doc, odt, ods, odp, rtf, epub, fb2, png/jpg/tiff/gif/webp/bmp';
+  'docx, xlsx, xls, pptx, pdf, md, html, csv, tsv, legacy doc, odt, ods, odp, rtf, epub, fb2, eml, png/jpg/tiff/gif/webp/bmp';

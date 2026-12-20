@@ -268,18 +268,20 @@ export type OcrCommandRunner = (
   cmd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  timeout: number
+  timeout: number,
+  signal?: AbortSignal
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export async function listInstalledOcrLanguages(
   runtime: OcrRuntime,
   run: OcrCommandRunner,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<{ languages: string[]; warning?: DocumentWarning }> {
   try {
     const args = ['--list-langs'];
     if (runtime.tessdataDir) args.push('--tessdata-dir', runtime.tessdataDir);
-    const out = await run(runtime.bin, args, ocrProcessEnv(runtime), timeoutMs);
+    const out = await run(runtime.bin, args, ocrProcessEnv(runtime), timeoutMs, signal);
     const languages = parseTesseractListLangs(`${out.stdout}\n${out.stderr}`);
     if (languages.length) return { languages };
   } catch (err) {

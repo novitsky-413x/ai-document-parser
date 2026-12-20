@@ -1,5 +1,6 @@
 import type JSZip from 'jszip';
 import { DocumentError, wrapError } from '../utils/errors.js';
+import { DEFAULT_LIMITS, type ResourceLimits } from '../utils/limits.js';
 import { loadZipBuffer, readFileLimited } from '../utils/zip.js';
 import type { ContentBlock, InlineRun, PptxStructured } from '../types.js';
 import { flattenBlocksToParagraphs } from '../convert/blocks.js';
@@ -180,10 +181,13 @@ async function readPptxFromZip(zip: JSZip): Promise<PptxStructured> {
   return { format: 'pptx', slides, blocks };
 }
 
-export async function readPptxStructured(filePath: string): Promise<PptxStructured> {
+export async function readPptxStructured(
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<PptxStructured> {
   try {
-    const buf = await readFileLimited(filePath);
-    return readPptxStructuredFromBuffer(buf);
+    const buf = await readFileLimited(filePath, limits);
+    return readPptxStructuredFromBuffer(buf, limits);
   } catch (err) {
     if (err instanceof DocumentError) throw err;
     throw wrapError('PARSE_FAILED', `Failed to parse pptx ${filePath}`, err);
@@ -191,10 +195,11 @@ export async function readPptxStructured(filePath: string): Promise<PptxStructur
 }
 
 export async function readPptxStructuredFromBuffer(
-  buf: Buffer
+  buf: Buffer,
+  limits: ResourceLimits = DEFAULT_LIMITS
 ): Promise<PptxStructured> {
   try {
-    const zip = await loadZipBuffer(buf);
+    const zip = await loadZipBuffer(buf, limits);
     return readPptxFromZip(zip);
   } catch (err) {
     if (err instanceof DocumentError) throw err;

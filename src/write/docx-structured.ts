@@ -3,27 +3,36 @@ import {
   BorderStyle,
   Document,
   ExternalHyperlink,
+  FootnoteReferenceRun,
   HeadingLevel,
+  ImageRun,
   LevelFormat,
   LineRuleType,
   Packer,
+  PageBreak,
   Paragraph,
+  StringValueElement,
   Table,
   TableCell,
+  TableProperties,
   TableRow,
   TextRun,
+  VerticalMergeType,
   WidthType,
+  type INumberingOptions,
+  type ITableOptions,
 } from 'docx';
 import type { CanonicalFlowBlock, CanonicalInline, CanonicalTableCell } from '../ir/types.js';
 import type { BlockLayout, DocumentLayout } from '../types.js';
 import { codeStyleId } from '../utils/code-style.js';
 import { QUOTE_STYLE_ID } from '../utils/quote-style.js';
+import { sanitizeHref } from '../utils/url.js';
 
-const NUMBERING_REF = 'adp-ordered';
+const CAPTION_STYLE = 'Caption';
 const MAX_LIST_LEVEL = 8;
 const CODE_FONT = 'Consolas';
-/** Usable page width in twips (~A4 / Letter with ~1" margins). */
 const TABLE_WIDTH_DXA = 9026;
+const MAX_IMAGE_WIDTH_PX = 540;
 
 const TABLE_BORDER = { style: BorderStyle.SINGLE, size: 4, color: '000000' };
 const TABLE_BORDERS = {
@@ -33,15 +42,12 @@ const TABLE_BORDERS = {
   right: TABLE_BORDER,
 };
 
-/** Points → twentieths of a point (twips). */
+type ParagraphChildItem = TextRun | ExternalHyperlink | FootnoteReferenceRun | ImageRun | PageBreak;
+
 function twips(pt: number): number {
   return Math.round(pt * 20);
 }
 
-/**
- * CSS line-height is a multiple of the font size; Word "multiple" spacing is a
- * multiple of the font's natural line (~1.15 × size for common fonts).
- */
 const CSS_NORMAL_LINE = 1.15;
 
 function lineSpacing(lineHeight: number): { line: number; lineRule: (typeof LineRuleType)['AUTO'] } {
@@ -55,7 +61,6 @@ const ALIGN = {
   justify: AlignmentType.JUSTIFIED,
 } as const;
 
-/** Paragraph options from block layout (alignment, spacing, indents, page break). */
 function paragraphLayout(layout: BlockLayout | undefined): Record<string, unknown> {
   if (!layout) return {};
   const out: Record<string, unknown> = {};
@@ -83,6 +88,8 @@ function textRunOptions(r: CanonicalInline): Record<string, unknown> {
     italics: r.italic,
     strike: r.strike,
     ...(r.underline ? { underline: {} } : {}),
+    ...(r.superscript ? { superScript: true } : {}),
+    ...(r.subscript ? { subScript: true } : {}),
     ...(r.sizePt ? { size: Math.round(r.sizePt * 2) } : {}),
     ...(r.code ? { font: CODE_FONT } : r.font ? { font: r.font } : {}),
     ...(r.color ? { color: r.color } : {}),
@@ -91,7 +98,6 @@ function textRunOptions(r: CanonicalInline): Record<string, unknown> {
   };
 }
 
-/** `\n` in run text is a line break (`w:br`), matching how DOCX is read. */
 function textRuns(r: CanonicalInline): TextRun[] {
   const parts = r.text.replace(/\r\n/g, '\n').split('\n');
   return parts.map(
@@ -104,42 +110,203 @@ function textRuns(r: CanonicalInline): TextRun[] {
   );
 }
 
-function runsToChildren(runs: CanonicalInline[]): Array<TextRun | ExternalHyperlink> {
-  return runs.flatMap((r): Array<TextRun | ExternalHyperlink> => {
+function runsToChildren(
+  runs: CanonicalInline[],
+  footnoteIds: Map<string, number>
+): ParagraphChildItem[] {
+  return runs.flatMap((r): ParagraphChildItem[] => {
+    if (r.footnoteRef) {
+      const numId = footnoteIds.get(r.footnoteRef);
+      if (numId !== undefined) {
+        return [new FootnoteReferenceRun(numId)];
+      }
+    }
     const runsOut = textRuns(r);
     if (r.href) {
-      return [new ExternalHyperlink({ children: runsOut, link: r.href })];
+      const safe = sanitizeHref(r.href);
+      if (safe) {
+        return [new ExternalHyperlink({ children: runsOut, link: safe })];
+      }
     }
     return runsOut;
   });
 }
 
+function createNumbering() {
+  const config: Array<INumberingOptions['config'][number]> = [];
+  const references = new Map<string, string>();
+  let instance = 0;
+  return {
+    config,
+    next(level: number, start = 1) {
+      const key = level + ':' + start;
+      let reference = references.get(key);
+      if (reference === undefined) {
+        reference = 'adp-ordered-' + config.length;
+        references.set(key, reference);
+        config.push({
+          reference,
+          levels: Array.from({ length: MAX_LIST_LEVEL + 1 }, (_, index) => ({
+            level: index,
+            format: LevelFormat.DECIMAL,
+            text: '%' + (index + 1) + '.',
+            start: index === level ? start : 1,
+            style: { paragraph: { indent: { left: 720 * (index + 1), hanging: 360 } } },
+          })),
+        });
+      }
+      // A new concrete numbering instance restarts even a list with the same start number.
+      return { reference, level, instance: instance++ };
+    },
+  };
+}
+
 function listToParagraphs(
   list: Extract<CanonicalFlowBlock, { type: 'list' }>,
   depth: number,
-  out: Array<Paragraph | Table>
+  out: Array<Paragraph | Table>,
+  footnoteIds: Map<string, number>,
+  numbering: ReturnType<typeof createNumbering>
 ): void {
   const level = Math.min(depth, MAX_LIST_LEVEL);
+  const ordered = list.ordered ? numbering.next(level, list.start) : undefined;
   for (const item of list.items) {
     for (const sub of item) {
       if (sub.type === 'paragraph' || sub.type === 'heading') {
         out.push(
           new Paragraph({
-            ...(list.ordered
-              ? { numbering: { reference: NUMBERING_REF, level } }
-              : { bullet: { level } }),
-            children: runsToChildren(sub.runs),
+            ...(ordered ? { numbering: ordered } : { bullet: { level } }),
+            children: runsToChildren(sub.runs, footnoteIds),
           })
         );
       } else if (sub.type === 'list') {
-        listToParagraphs(sub, depth + 1, out);
+        listToParagraphs(sub, depth + 1, out, footnoteIds, numbering);
       }
     }
   }
 }
 
+function sniffImageDimensions(buf: Buffer): { width: number; height: number } | undefined {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    const w = buf.readUInt32BE(16);
+    const h = buf.readUInt32BE(20);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  if (buf.length >= 10 && buf.toString('ascii', 0, 3) === 'GIF') {
+    const w = buf.readUInt16LE(6);
+    const h = buf.readUInt16LE(8);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  if (buf.length >= 26 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    const w = Math.abs(buf.readInt32LE(18));
+    const h = Math.abs(buf.readInt32LE(22));
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 8 < buf.length) {
+      if (buf[i] !== 0xff) break;
+      const marker = buf[i + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const len = buf.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xc3 && i + 8 < buf.length) {
+        const h = buf.readUInt16BE(i + 5);
+        const w = buf.readUInt16BE(i + 7);
+        if (w > 0 && h > 0) return { width: w, height: h };
+      }
+      if (len < 2) break;
+      i += 2 + len;
+    }
+  }
+  return undefined;
+}
+
+function decodeDataUriImage(
+  src: string
+): { type: 'png' | 'jpg' | 'gif' | 'bmp'; data: Buffer } | null {
+  const m = /^data:image\/(png|jpeg|jpg|gif|bmp);base64,([\s\S]+)$/i.exec(src.trim());
+  if (!m) return null;
+  const rawType = m[1].toLowerCase();
+  const type: 'png' | 'jpg' | 'gif' | 'bmp' =
+    rawType === 'jpeg' ? 'jpg' : (rawType as 'png' | 'jpg' | 'gif' | 'bmp');
+  const data = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+  if (!data.length) return null;
+  return { type, data };
+}
+
+function imageBlockToParagraph(
+  block: Extract<CanonicalFlowBlock, { type: 'image' }>
+): Paragraph | null {
+  const decoded = decodeDataUriImage(block.src);
+  if (!decoded) return null;
+  const sniffed = sniffImageDimensions(decoded.data);
+  let width = block.width && block.width > 0 ? Math.round(block.width) : sniffed?.width ?? 200;
+  let height = block.height && block.height > 0 ? Math.round(block.height) : sniffed?.height ?? 150;
+  if (width > MAX_IMAGE_WIDTH_PX) {
+    const scale = MAX_IMAGE_WIDTH_PX / width;
+    width = MAX_IMAGE_WIDTH_PX;
+    height = Math.max(1, Math.round(height * scale));
+  }
+  width = Math.max(1, width);
+  height = Math.max(1, height);
+
+  const alt = block.alt?.trim();
+  return new Paragraph({
+    children: [
+      new ImageRun({
+        type: decoded.type,
+        data: decoded.data,
+        transformation: { width, height },
+        ...(alt ? { altText: { name: alt, description: alt, title: alt } } : {}),
+      }),
+    ],
+  });
+}
+
+function collectFootnotes(blocks: CanonicalFlowBlock[]): {
+  footnoteIds: Map<string, number>;
+  footnotes: Record<number, { children: Paragraph[] }>;
+} {
+  const footnoteIds = new Map<string, number>();
+  const defs: Array<{ id: string; blocks: CanonicalFlowBlock[] }> = [];
+
+  const walk = (list: CanonicalFlowBlock[]) => {
+    for (const b of list) {
+      if (b.type === 'footnote_def') {
+        if (!footnoteIds.has(b.id)) {
+          footnoteIds.set(b.id, footnoteIds.size + 1);
+          defs.push({ id: b.id, blocks: b.blocks });
+        }
+      } else if (b.type === 'blockquote') {
+        walk(b.blocks);
+      }
+    }
+  };
+  walk(blocks);
+
+  const footnotes: Record<number, { children: Paragraph[] }> = {};
+  for (const def of defs) {
+    const numId = footnoteIds.get(def.id)!;
+    const paras: Paragraph[] = [];
+    for (const inner of def.blocks) {
+      if (inner.type === 'paragraph' || inner.type === 'heading') {
+        paras.push(new Paragraph({ children: runsToChildren(inner.runs, footnoteIds) }));
+      }
+    }
+    if (!paras.length) paras.push(new Paragraph(' '));
+    footnotes[numId] = { children: paras };
+  }
+
+  return { footnoteIds, footnotes };
+}
+
 export type DocxWriteOptions = {
-  /** Document defaults (font, size, color, line height) and page size/margins. */
   layout?: DocumentLayout;
 };
 
@@ -148,7 +315,9 @@ export async function writeDocxFromBlocks(
   options: DocxWriteOptions = {}
 ): Promise<Buffer> {
   const docLayout = options.layout ?? {};
+  const { footnoteIds, footnotes } = collectFootnotes(blocks);
   const children: Array<Paragraph | Table> = [];
+  const numbering = createNumbering();
 
   for (const b of blocks) {
     if (b.type === 'heading') {
@@ -165,12 +334,12 @@ export async function writeDocxFromBlocks(
         new Paragraph({
           heading: map[level - 1],
           ...paragraphLayout(b.layout),
-          children: runsToChildren(b.runs),
+          children: runsToChildren(b.runs, footnoteIds),
         })
       );
     } else if (b.type === 'paragraph') {
       children.push(
-        new Paragraph({ ...paragraphLayout(b.layout), children: runsToChildren(b.runs) })
+        new Paragraph({ ...paragraphLayout(b.layout), children: runsToChildren(b.runs, footnoteIds) })
       );
     } else if (b.type === 'code') {
       children.push(
@@ -185,6 +354,13 @@ export async function writeDocxFromBlocks(
           border: { bottom: { style: BorderStyle.SINGLE, size: 6, space: 1 } },
         })
       );
+    } else if (b.type === 'page_break') {
+      children.push(new Paragraph({ children: [new PageBreak()] }));
+    } else if (b.type === 'image') {
+      const p = imageBlockToParagraph(b);
+      if (p) children.push(p);
+    } else if (b.type === 'footnote_def') {
+      // Collected into Document.footnotes above.
     } else if (b.type === 'blockquote') {
       for (const inner of b.blocks) {
         if (inner.type === 'paragraph' || inner.type === 'heading') {
@@ -195,15 +371,22 @@ export async function writeDocxFromBlocks(
               indent: {
                 left: 720 + (inner.layout?.indentLeftPt ? twips(inner.layout.indentLeftPt) : 0),
               },
-              children: runsToChildren(inner.runs),
+              children: runsToChildren(inner.runs, footnoteIds),
             })
           );
         }
       }
     } else if (b.type === 'table') {
-      children.push(tableFromCanonical(b));
+      if (b.caption) {
+        children.push(new Paragraph({
+          style: CAPTION_STYLE,
+          keepNext: true,
+          children: textRuns({ text: b.caption }),
+        }));
+      }
+      children.push(tableFromCanonical(b, footnoteIds));
     } else if (b.type === 'list') {
-      listToParagraphs(b, 0, children);
+      listToParagraphs(b, 0, children, footnoteIds, numbering);
     }
   }
 
@@ -217,6 +400,7 @@ export async function writeDocxFromBlocks(
   const hasDefaults = Object.keys(defaultRun).length || Object.keys(defaultParagraph).length;
 
   const doc = new Document({
+    ...(Object.keys(footnotes).length ? { footnotes } : {}),
     styles: {
       ...(hasDefaults
         ? {
@@ -228,7 +412,6 @@ export async function writeDocxFromBlocks(
             },
           }
         : {}),
-      // Cast: docx typings reject mixed style option shapes (code vs quote).
       paragraphStyles: [
         ...codeStyles.map((id) => ({
           id,
@@ -247,21 +430,17 @@ export async function writeDocxFromBlocks(
           quickStyle: true,
           paragraph: { indent: { left: 720 } },
         },
+        {
+          id: CAPTION_STYLE,
+          name: 'Caption',
+          basedOn: 'Normal',
+          next: 'Normal',
+          run: { italics: true },
+          paragraph: { keepNext: true },
+        },
       ] as never,
     },
-    numbering: {
-      config: [
-        {
-          reference: NUMBERING_REF,
-          levels: Array.from({ length: MAX_LIST_LEVEL + 1 }, (_, level) => ({
-            level,
-            format: LevelFormat.DECIMAL,
-            text: `%${level + 1}.`,
-            indent: { left: 720 * (level + 1), hanging: 360 },
-          })),
-        },
-      ],
-    },
+    numbering: { config: numbering.config },
     sections: [
       {
         ...sectionProperties(docLayout),
@@ -277,7 +456,6 @@ function sectionProperties(layout: DocumentLayout): Record<string, unknown> {
   if (!p) return {};
   const page: Record<string, unknown> = {};
   if (p.widthPt && p.heightPt) {
-    // docx swaps width/height itself when orientation is landscape.
     const landscape = p.widthPt > p.heightPt;
     page.size = {
       width: twips(Math.min(p.widthPt, p.heightPt)),
@@ -320,36 +498,135 @@ function codeLineRuns(text: string): TextRun[] {
   return runs;
 }
 
-function tableFromCanonical(
-  block: Extract<CanonicalFlowBlock, { type: 'table' }>
-): Table {
-  const colCount = Math.max(1, ...block.rows.map((r) => r.length));
-  const colWidth = Math.max(1, Math.floor(TABLE_WIDTH_DXA / colCount));
-  const columnWidths = Array.from({ length: colCount }, () => colWidth);
-
-  return new Table({
-    width: { size: TABLE_WIDTH_DXA, type: WidthType.DXA },
-    columnWidths,
-    rows: block.rows.map((row) => {
-      const cells = padRow(row, colCount);
-      return new TableRow({
-        children: cells.map(
-          (cell) =>
-            new TableCell({
-              borders: TABLE_BORDERS,
-              width: { size: colWidth, type: WidthType.DXA },
-              children: cellParagraphs(cell),
-            })
-        ),
-      });
-    }),
-  });
+function measureTableCols(rows: CanonicalTableCell[][]): number {
+  const active = new Map<number, { colspan: number; remaining: number }>();
+  let maxCols = 1;
+  for (const row of rows) {
+    let col = 0;
+    const consumeContinuations = () => {
+      while (active.has(col)) {
+        const m = active.get(col)!;
+        const cs = m.colspan;
+        if (m.remaining <= 1) active.delete(col);
+        else m.remaining--;
+        col += cs;
+      }
+    };
+    for (const cell of row) {
+      consumeContinuations();
+      const cs = Math.max(1, cell.colspan ?? 1);
+      const rs = Math.max(1, cell.rowspan ?? 1);
+      if (rs > 1) {
+        active.set(col, { colspan: cs, remaining: rs - 1 });
+      }
+      col += cs;
+    }
+    consumeContinuations();
+    for (const [k, m] of [...active.entries()]) {
+      if (k >= col) {
+        col = Math.max(col, k + m.colspan);
+        if (m.remaining <= 1) active.delete(k);
+        else m.remaining--;
+      }
+    }
+    if (col > maxCols) maxCols = col;
+  }
+  return maxCols;
 }
 
-function padRow(row: CanonicalTableCell[], colCount: number): CanonicalTableCell[] {
-  const cells = row.slice(0, colCount);
-  while (cells.length < colCount) cells.push({ text: '' });
-  return cells;
+class CaptionedTable extends Table {
+  constructor(options: ITableOptions, caption: string | undefined) {
+    super(options);
+    if (!caption) return;
+    // docx does not expose tblCaption in ITableOptions. Add the native
+    // table property while keeping the table/grid/rows generated by docx.
+    const properties = this.root.find((child) => child instanceof TableProperties);
+    if (!(properties instanceof TableProperties)) throw new Error('DOCX table properties are missing');
+    properties.addChildElement(new StringValueElement('w:tblCaption', caption));
+  }
+}
+
+function tableFromCanonical(
+  block: Extract<CanonicalFlowBlock, { type: 'table' }>,
+  footnoteIds: Map<string, number>
+): Table {
+  const colCount = measureTableCols(block.rows);
+  const colWidth = Math.max(1, Math.floor(TABLE_WIDTH_DXA / colCount));
+  const columnWidths = Array.from({ length: colCount }, () => colWidth);
+  const headerRows = block.headerRows ?? 0;
+
+  const activeMerges = new Map<number, { colspan: number; remaining: number }>();
+
+  const tableRows = block.rows.map((row, rowIdx) => {
+    const outCells: TableCell[] = [];
+    let col = 0;
+
+    const emitPendingContinuations = () => {
+      while (activeMerges.has(col)) {
+        const m = activeMerges.get(col)!;
+        outCells.push(
+          new TableCell({
+            borders: TABLE_BORDERS,
+            width: { size: colWidth * m.colspan, type: WidthType.DXA },
+            ...(m.colspan > 1 ? { columnSpan: m.colspan } : {}),
+            verticalMerge: VerticalMergeType.CONTINUE,
+            children: [new Paragraph('')],
+          })
+        );
+        if (m.remaining <= 1) activeMerges.delete(col);
+        else m.remaining--;
+        col += m.colspan;
+      }
+    };
+
+    for (const cell of row) {
+      emitPendingContinuations();
+      const cs = Math.max(1, cell.colspan ?? 1);
+      const rs = Math.max(1, cell.rowspan ?? 1);
+      outCells.push(
+        new TableCell({
+          borders: TABLE_BORDERS,
+          width: { size: colWidth * cs, type: WidthType.DXA },
+          ...(cs > 1 ? { columnSpan: cs } : {}),
+          ...(rs > 1 ? { verticalMerge: VerticalMergeType.RESTART } : {}),
+          children: cellParagraphs(cell, footnoteIds),
+        })
+      );
+      if (rs > 1) {
+        activeMerges.set(col, { colspan: cs, remaining: rs - 1 });
+      }
+      col += cs;
+    }
+
+    while (col < colCount) {
+      if (activeMerges.has(col)) {
+        emitPendingContinuations();
+      } else {
+        outCells.push(
+          new TableCell({
+            borders: TABLE_BORDERS,
+            width: { size: colWidth, type: WidthType.DXA },
+            children: [new Paragraph(' ')],
+          })
+        );
+        col++;
+      }
+    }
+
+    const isHeaderRow =
+      rowIdx < headerRows || (row.length > 0 && row.every((c) => c.isHeader === true));
+
+    return new TableRow({
+      ...(isHeaderRow ? { tableHeader: true } : {}),
+      children: outCells,
+    });
+  });
+
+  return new CaptionedTable({
+    width: { size: TABLE_WIDTH_DXA, type: WidthType.DXA },
+    columnWidths,
+    rows: tableRows,
+  }, block.caption);
 }
 
 function splitRunsOnNewlines(runs: CanonicalInline[]): CanonicalInline[][] {
@@ -366,12 +643,17 @@ function splitRunsOnNewlines(runs: CanonicalInline[]): CanonicalInline[][] {
   return lines.length ? lines : [[]];
 }
 
-function cellParagraphs(cell: CanonicalTableCell): Paragraph[] {
+function cellParagraphs(
+  cell: CanonicalTableCell,
+  footnoteIds: Map<string, number>
+): Paragraph[] {
+  const alignOpt = cell.align ? { alignment: ALIGN[cell.align] } : {};
   if (cell.runs?.length) {
     return splitRunsOnNewlines(cell.runs).map(
       (runs) =>
         new Paragraph({
-          children: runsToChildren(runs.length ? runs : [{ text: ' ' }]),
+          ...alignOpt,
+          children: runsToChildren(runs.length ? runs : [{ text: ' ' }], footnoteIds),
         })
     );
   }
@@ -379,6 +661,7 @@ function cellParagraphs(cell: CanonicalTableCell): Paragraph[] {
   return lines.map(
     (line) =>
       new Paragraph({
+        ...alignOpt,
         children: [new TextRun({ text: line.length ? line : ' ' })],
       })
   );

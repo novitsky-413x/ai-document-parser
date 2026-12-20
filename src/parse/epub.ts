@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { DocumentError, wrapError } from '../utils/errors.js';
+import { DEFAULT_LIMITS, type ResourceLimits } from '../utils/limits.js';
 import { loadZipBuffer } from '../utils/zip.js';
 import { htmlToBlocks } from './html-blocks.js';
 import type { CanonicalFlowBlock, FlowChapter, ParsedCanonical } from '../ir/types.js';
@@ -22,9 +23,12 @@ function resolveEpubHref(opfDir: string, href: string): string {
   return parts.join('/');
 }
 
-export async function parseEpub(buf: Buffer): Promise<ParsedCanonical> {
+export async function parseEpub(
+  buf: Buffer,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<ParsedCanonical> {
   try {
-    const zip = await loadZipBuffer(buf);
+    const zip = await loadZipBuffer(buf, limits);
     const container = zip.file('META-INF/container.xml');
     if (!container) throw new DocumentError('PARSE_FAILED', 'Invalid EPUB: missing container.xml');
     const containerXml = await container.async('string');

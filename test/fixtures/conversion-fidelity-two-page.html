@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Quarterly Operations Brief</title></head>
+<body>
+<h1>Quarterly Operations Brief</h1>
+<p>Executive summary with <strong>bold</strong>, <em>italic</em>, <u>underlined</u>, <s>deprecated</s>, <code>inline_code()</code>, H<sub>2</sub>O, E=mc<sup>2</sup>, an external <a href="https://example.org/report">official report</a>, and a footnote reference<sup class="footnote-ref"><a href="#fn-fn1" id="fnref-fn1">1</a></sup>.</p>
+
+<h2>1. Regional Metrics Table</h2>
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2">Region</th>
+      <th colspan="2" style="text-align:center">Revenue (USD)</th>
+      <th rowspan="2" style="text-align:right">Notes</th>
+    </tr>
+    <tr>
+      <th style="text-align:right">Q1</th>
+      <th style="text-align:right">Q2</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="2">EMEA</td>
+      <td style="text-align:right"><strong>120k</strong></td>
+      <td style="text-align:right">145k</td>
+      <td>See <a href="https://example.org/emea">EMEA deck</a></td>
+    </tr>
+    <tr>
+      <td style="text-align:right">98k</td>
+      <td style="text-align:right">112k</td>
+      <td><em>Revised</em></td>
+    </tr>
+    <tr>
+      <td>APAC</td>
+      <td colspan="2" style="text-align:center">Pending audit</td>
+      <td>Contact <a href="mailto:ops@example.org">ops@example.org</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="page-break" style="page-break-before: always"></div>
+
+<h2>2. Action Plan and Diagram</h2>
+<ol>
+  <li>Stabilize conversion pipeline
+    <ul>
+      <li>Verify <strong>colspan</strong> and <em>rowspan</em> grid widths
+        <ol>
+          <li>Check <code>w:tblGrid</code> column count</li>
+          <li>Check <code>w:vMerge</code> continuation cells</li>
+        </ol>
+      </li>
+      <li>Validate embedded media relationships</li>
+    </ul>
+  </li>
+  <li>Publish release notes<sup class="footnote-ref"><a href="#fn-fn2" id="fnref-fn2">2</a></sup></li>
+</ol>
+
+<blockquote>
+  <p>Reliability matters for both automated agents and desktop users.</p>
+</blockquote>
+
+<pre><code class="language-ts">const res = await convertDocument(input, 'docx');
+</code></pre>
+
+<figure>
+  <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==" alt="Architecture diagram thumbnail" width="120" height="80" />
+</figure>
+
+<section class="footnotes">
+  <ol>
+    <li id="fn-fn1"><p>All revenue figures are unaudited preliminary totals.</p></li>
+    <li id="fn-fn2"><p>Release checklist tracked at <a href="https://example.org/checklist">checklist</a>.</p></li>
+  </ol>
+</section>
+</body>
+</html>

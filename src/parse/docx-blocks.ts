@@ -1,9 +1,14 @@
 import { DocumentError } from '../utils/errors.js';
-import type { ContentBlock, DocxStructured, InlineRun } from '../types.js';
+import type { ContentBlock, DocxStructured, InlineRun, TableCell, TextAlign } from '../types.js';
 import { flattenBlocksToParagraphs } from '../convert/blocks.js';
 import { isMonospaceFont, parseCodeStyleId } from '../utils/code-style.js';
 import { coalesceAdjacentBlockquotes, isQuoteStyleId } from '../utils/quote-style.js';
 import type JSZip from 'jszip';
+
+export type DocxMediaEntry = {
+  dataUri: string;
+  mediaType: string;
+};
 
 export type DocxPackageParts = {
   documentXml: string;
@@ -12,15 +17,33 @@ export type DocxPackageParts = {
   relsXml?: string;
   footnotesXml?: string;
   endnotesXml?: string;
+  media?: Map<string, DocxMediaEntry>;
 };
 
-type CharStyleFlags = { bold?: boolean; italic?: boolean; strike?: boolean };
+type CharStyleFlags = {
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+  underline?: boolean;
+  superscript?: boolean;
+  subscript?: boolean;
+};
 
+type NumberingLevel = { format?: string; start?: number };
 type NumberingIndex = {
-  /** numId -> abstractNumId */
   numToAbstract: Map<string, string>;
-  /** abstractNumId -> ilvl -> numFmt */
-  abstractLevels: Map<string, Map<number, string>>;
+  abstractLevels: Map<string, Map<number, NumberingLevel>>;
+  overrides: Map<string, Map<number, NumberingLevel>>;
+};
+
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
 };
 
 function decodeXmlEntities(s: string): string {
@@ -35,9 +58,10 @@ function decodeXmlEntities(s: string): string {
 function attr(el: string, name: string): string | undefined {
   const re = new RegExp(`${name}="([^"]*)"`, 'i');
   const m = re.exec(el);
-  if (m) return m[1];
+  if (m) return decodeXmlEntities(m[1]);
   const re2 = new RegExp(`${name}='([^']*)'`, 'i');
-  return re2.exec(el)?.[1];
+  const m2 = re2.exec(el);
+  return m2 ? decodeXmlEntities(m2[1]) : undefined;
 }
 
 function extractBodyInner(xml: string): string {
@@ -45,7 +69,6 @@ function extractBodyInner(xml: string): string {
   return m ? m[1] : xml;
 }
 
-/** Find matching close for a start tag at `start`, handling nesting of the same local name. */
 function findBalancedEnd(xml: string, start: number, localName: string): number {
   const openRe = new RegExp(`<w:${localName}\\b`, 'g');
   const closeRe = new RegExp(`</w:${localName}>`, 'g');
@@ -53,7 +76,6 @@ function findBalancedEnd(xml: string, start: number, localName: string): number 
   const first = openRe.exec(xml);
   if (!first || first.index !== start) return -1;
 
-  // Self-closing empty element: <w:p .../>
   const gt = xml.indexOf('>', first.index);
   if (gt < 0) return -1;
   if (xml.charAt(gt - 1) === '/') return gt + 1;
@@ -69,7 +91,6 @@ function findBalancedEnd(xml: string, start: number, localName: string): number 
     if (nextOpen && nextOpen.index < nextClose.index) {
       const openGt = xml.indexOf('>', nextOpen.index);
       if (openGt < 0) return -1;
-      // Nested self-closing does not increase depth.
       if (xml.charAt(openGt - 1) === '/') {
         i = openGt + 1;
         continue;
@@ -95,7 +116,6 @@ function iterBodyParts(body: string): Array<{ kind: 'p' | 'tbl'; xml: string }> 
     let kind: 'p' | 'tbl';
     let start: number;
     if (tblAt >= 0 && (pAt < 0 || tblAt < pAt)) {
-      // '<w:tbl' must be followed by space, /, or > (not tblGrid / tblPr…)
       const after = body.charAt(tblAt + 6);
       if (after && !/[\s/>]/.test(after)) {
         i = tblAt + 6;
@@ -114,7 +134,6 @@ function iterBodyParts(body: string): Array<{ kind: 'p' | 'tbl'; xml: string }> 
     }
     const end = findBalancedEnd(body, start, kind);
     if (end < 0) {
-      // Skip malformed tag instead of aborting the rest of the document.
       i = start + 1;
       continue;
     }
@@ -138,6 +157,17 @@ function parseRels(relsXml: string | undefined): Map<string, string> {
   return map;
 }
 
+function isUnderlineEnabled(rPr: string): boolean {
+  const m = /<w:u\b([^>]*)>/i.exec(rPr);
+  if (!m) return false;
+  const val = /w:val="([^"]*)"/i.exec(m[1])?.[1] ?? /w:val='([^']*)'/i.exec(m[1])?.[1];
+  if (val != null) {
+    const v = val.toLowerCase();
+    return v !== 'none' && v !== '0' && v !== 'false';
+  }
+  return true;
+}
+
 function parseCharStyles(stylesXml: string | undefined): Map<string, CharStyleFlags> {
   const map = new Map<string, CharStyleFlags>();
   if (!stylesXml) return map;
@@ -147,10 +177,6 @@ function parseCharStyles(stylesXml: string | undefined): Map<string, CharStyleFl
   while ((sm = styleRe.exec(stylesXml)) !== null) {
     const block = sm[0];
     const open = block.match(/<w:style\b[^>]*>/)?.[0] ?? '';
-    const type = attr(open, 'w:type');
-    if (type && type !== 'character' && type !== 'paragraph') {
-      // still allow character + paragraph for rPr/pPr basedOn chains
-    }
     const styleId =
       attr(open, 'w:styleId') ??
       /<w:name\b[^>]*w:val="([^"]+)"/.exec(block)?.[1];
@@ -163,16 +189,15 @@ function parseCharStyles(stylesXml: string | undefined): Map<string, CharStyleFl
     if (isOnOffEnabled(rPr, 'strike') || isOnOffEnabled(rPr, 'dstrike')) {
       flags.strike = true;
     }
+    if (isUnderlineEnabled(rPr) && !/^Hyperlink$/i.test(styleId)) flags.underline = true;
 
-    // Well-known Word character style names even if rPr empty in basedOn leaf
     if (/^Strong$/i.test(styleId)) flags.bold = true;
     if (/^(Emphasis|SubtleEmphasis|IntenseEmphasis)$/i.test(styleId)) flags.italic = true;
     if (/IntenseEmphasis/i.test(styleId)) flags.bold = true;
 
-    if (flags.bold || flags.italic || flags.strike) map.set(styleId, flags);
+    if (flags.bold || flags.italic || flags.strike || flags.underline) map.set(styleId, flags);
   }
 
-  // Resolve basedOn once
   const basedOn = new Map<string, string>();
   const styleRe2 = /<w:style\b[^>]*>[\s\S]*?<\/w:style>/g;
   let sm2: RegExpExecArray | null;
@@ -195,12 +220,15 @@ function parseCharStyles(stylesXml: string | undefined): Map<string, CharStyleFl
       bold: own.bold || parent.bold,
       italic: own.italic || parent.italic,
       strike: own.strike || parent.strike,
+      underline: own.underline || parent.underline,
     };
   };
 
   for (const id of new Set([...map.keys(), ...basedOn.keys()])) {
     const resolved = resolve(id);
-    if (resolved.bold || resolved.italic || resolved.strike) map.set(id, resolved);
+    if (resolved.bold || resolved.italic || resolved.strike || resolved.underline) {
+      map.set(id, resolved);
+    }
   }
 
   return map;
@@ -208,8 +236,9 @@ function parseCharStyles(stylesXml: string | undefined): Map<string, CharStyleFl
 
 function parseNumbering(numberingXml: string | undefined): NumberingIndex {
   const numToAbstract = new Map<string, string>();
-  const abstractLevels = new Map<string, Map<number, string>>();
-  if (!numberingXml) return { numToAbstract, abstractLevels };
+  const abstractLevels = new Map<string, Map<number, NumberingLevel>>();
+  const overrides = new Map<string, Map<number, NumberingLevel>>();
+  if (!numberingXml) return { numToAbstract, abstractLevels, overrides };
 
   const absRe = /<w:abstractNum\b[^>]*>[\s\S]*?<\/w:abstractNum>/g;
   let am: RegExpExecArray | null;
@@ -218,18 +247,17 @@ function parseNumbering(numberingXml: string | undefined): NumberingIndex {
     const open = block.match(/<w:abstractNum\b[^>]*>/)?.[0] ?? '';
     const absId = attr(open, 'w:abstractNumId');
     if (absId == null) continue;
-    const levels = new Map<number, string>();
+    const levels = new Map<number, NumberingLevel>();
     const lvlRe = /<w:lvl\b[^>]*>[\s\S]*?<\/w:lvl>/g;
     let lm: RegExpExecArray | null;
     while ((lm = lvlRe.exec(block)) !== null) {
       const lvlBlock = lm[0];
       const lvlOpen = lvlBlock.match(/<w:lvl\b[^>]*>/)?.[0] ?? '';
       const ilvl = Number(attr(lvlOpen, 'w:ilvl') ?? '0');
-      const fmt =
-        /<w:numFmt\b[^>]*w:val="([^"]+)"/.exec(lvlBlock)?.[1] ??
-        /<w:numFmt\b[^>]*w:val='([^']+)'/.exec(lvlBlock)?.[1] ??
-        'bullet';
-      levels.set(ilvl, fmt);
+      levels.set(ilvl, {
+        format: attr(lvlBlock.match(/<w:numFmt\b[^>]*>/)?.[0] ?? '', 'w:val'),
+        start: numberingValue(lvlBlock.match(/<w:start\b[^>]*>/)?.[0]),
+      });
     }
     abstractLevels.set(absId, levels);
   }
@@ -243,43 +271,59 @@ function parseNumbering(numberingXml: string | undefined): NumberingIndex {
     const absId =
       /<w:abstractNumId\b[^>]*w:val="([^"]+)"/.exec(block)?.[1] ??
       /<w:abstractNumId\b[^>]*w:val='([^']+)'/.exec(block)?.[1];
-    if (numId != null && absId != null) numToAbstract.set(numId, absId);
+    if (numId != null && absId != null) {
+      numToAbstract.set(numId, absId);
+      const levels = new Map<number, NumberingLevel>();
+      for (const [xml] of block.matchAll(/<w:lvlOverride\b[^>]*>[\s\S]*?<\/w:lvlOverride>/g)) {
+        const level = Number(attr(xml.match(/<w:lvlOverride\b[^>]*>/)?.[0] ?? '', 'w:ilvl') ?? '0');
+        levels.set(level, {
+          format: attr(xml.match(/<w:numFmt\b[^>]*>/)?.[0] ?? '', 'w:val'),
+          start: numberingValue(xml.match(/<w:startOverride\b[^>]*>/)?.[0]) ??
+            numberingValue(xml.match(/<w:start\b[^>]*>/)?.[0]),
+        });
+      }
+      if (levels.size) overrides.set(numId, levels);
+    }
   }
 
-  return { numToAbstract, abstractLevels };
+  return { numToAbstract, abstractLevels, overrides };
 }
 
-function isOrderedList(
-  paraXml: string,
-  numbering: NumberingIndex
-): boolean {
-  const numId =
-    /<w:numId\b[^>]*w:val="([^"]+)"/.exec(paraXml)?.[1] ??
-    /<w:numId\b[^>]*w:val='([^']+)'/.exec(paraXml)?.[1];
-  if (numId == null) return false;
-  const absId = numbering.numToAbstract.get(numId);
-  if (absId == null) return false;
-  const ilvl = listLevel(paraXml);
-  const fmt = numbering.abstractLevels.get(absId)?.get(ilvl) ?? 'bullet';
-  return fmt !== 'bullet' && fmt !== 'none';
+function numberingValue(tag: string | undefined): number | undefined {
+  const value = tag === undefined ? undefined : attr(tag, 'w:val');
+  if (value === undefined || !/^[+-]?\d+$/.test(value)) return undefined;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function paragraphNumbering(paraXml: string, numbering: NumberingIndex) {
+  const id = attr(paraXml.match(/<w:numId\b[^>]*>/)?.[0] ?? '', 'w:val');
+  if (id === undefined) return undefined;
+  const abstractId = numbering.numToAbstract.get(id);
+  if (abstractId === undefined) return undefined;
+  const level = listLevel(paraXml);
+  const definition = numbering.abstractLevels.get(abstractId)?.get(level);
+  const override = numbering.overrides.get(id)?.get(level);
+  const format = override?.format ?? definition?.format ?? 'bullet';
+  return { id, ordered: format !== 'bullet' && format !== 'none', start: override?.start ?? definition?.start ?? 1 };
 }
 
 function extractRunTexts(inner: string): string {
   const texts: string[] = [];
-  // Preserve tabs (TOC page-number separator), line breaks and text runs in document order.
   const tokenRe =
     /<w:tab\b[^/]*\/>|<w:tab\b[^>]*>\s*<\/w:tab>|<w:br\b[^>]*\/>|<w:br\b[^>]*>\s*<\/w:br>|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(inner)) !== null) {
     if (tm[0].startsWith('<w:tab')) texts.push('\t');
-    else if (tm[0].startsWith('<w:br')) texts.push('\n');
-    else texts.push(decodeXmlEntities(tm[1] ?? ''));
+    else if (tm[0].startsWith('<w:br')) {
+      if (/w:type=["']page["']/i.test(tm[0])) continue;
+      texts.push('\n');
+    } else texts.push(decodeXmlEntities(tm[1] ?? ''));
   }
   return texts.join('');
 }
 
 function isOnOffEnabled(rPr: string, tag: string): boolean {
-  // Word may disable with w:val="0" / "false" even when the element is present.
   const re = new RegExp(`<w:${tag}\\b([^>]*)>`, 'i');
   const m = re.exec(rPr);
   if (!m) return false;
@@ -311,11 +355,19 @@ function flagsFromRPr(
     fromStyle.strike ||
     isOnOffEnabled(rPr, 'strike') ||
     isOnOffEnabled(rPr, 'dstrike');
+  const underline =
+    fromStyle.underline || isUnderlineEnabled(rPr);
+  const vertAlign =
+    /<w:vertAlign\b[^>]*w:val="([^"]+)"/i.exec(rPr)?.[1]?.toLowerCase() ??
+    /<w:vertAlign\b[^>]*w:val='([^']+)'/i.exec(rPr)?.[1]?.toLowerCase();
 
   return {
     ...(bold ? { bold: true } : {}),
     ...(italic ? { italic: true } : {}),
     ...(strike ? { strike: true } : {}),
+    ...(underline ? { underline: true } : {}),
+    ...(vertAlign === 'superscript' ? { superscript: true } : {}),
+    ...(vertAlign === 'subscript' ? { subscript: true } : {}),
   };
 }
 
@@ -324,18 +376,17 @@ function parseRunElement(
   charStyles: Map<string, CharStyleFlags>,
   href?: string
 ): InlineRun | null {
-  // Footnote / endnote references inside a run
   const fn =
     /<w:footnoteReference\b[^>]*w:id="([^"]+)"/.exec(runXml)?.[1] ??
     /<w:footnoteReference\b[^>]*w:id='([^']+)'/.exec(runXml)?.[1];
   if (fn != null && fn !== '0' && fn !== '-1') {
-    return { text: `[^fn${fn}]` };
+    return { text: `[^fn${fn}]`, footnoteRef: `fn${fn}` };
   }
   const en =
     /<w:endnoteReference\b[^>]*w:id="([^"]+)"/.exec(runXml)?.[1] ??
     /<w:endnoteReference\b[^>]*w:id='([^']+)'/.exec(runXml)?.[1];
   if (en != null && en !== '0' && en !== '-1') {
-    return { text: `[^en${en}]` };
+    return { text: `[^en${en}]`, footnoteRef: `en${en}` };
   }
 
   const text = extractRunTexts(runXml);
@@ -355,16 +406,12 @@ function parseRunElement(
   };
 }
 
-/**
- * Walk paragraph children in order: hyperlinks and runs (skip nested runs already inside hyperlink).
- */
 function parseParagraphRuns(
   paraXml: string,
   charStyles: Map<string, CharStyleFlags>,
   rels: Map<string, string>
 ): InlineRun[] {
   const runs: InlineRun[] = [];
-  // Strip pPr to avoid matching inside props
   const withoutPPr = paraXml.replace(/<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/, '');
 
   const tokenRe = /<w:hyperlink\b[^>]*>[\s\S]*?<\/w:hyperlink>|<w:r\b[^>]*>[\s\S]*?<\/w:r>/g;
@@ -393,7 +440,6 @@ function parseParagraphRuns(
 
   if (runs.length === 0) {
     const text = extractRunTexts(withoutPPr);
-    // Also strip tab-only TOC leftovers
     const cleaned = text.replace(/\t/g, ' ').replace(/\s+/g, ' ').trim();
     if (cleaned) runs.push({ text: cleaned });
   }
@@ -407,10 +453,32 @@ function paragraphStyleId(paraXml: string): string | undefined {
   );
 }
 
+function paragraphAlign(paraXml: string): TextAlign | undefined {
+  const pPr = /<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/.exec(paraXml)?.[0];
+  if (!pPr) return undefined;
+  const val =
+    /<w:jc\b[^>]*w:val="([^"]+)"/i.exec(pPr)?.[1]?.toLowerCase() ??
+    /<w:jc\b[^>]*w:val='([^']+)'/i.exec(pPr)?.[1]?.toLowerCase();
+  if (val === 'left' || val === 'start') return 'left';
+  if (val === 'center') return 'center';
+  if (val === 'right' || val === 'end') return 'right';
+  if (val === 'both' || val === 'distribute' || val === 'justify') return 'justify';
+  return undefined;
+}
+
+function hasPageBreakBefore(paraXml: string): boolean {
+  const pPr = /<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/.exec(paraXml)?.[0];
+  if (!pPr) return false;
+  return isOnOffEnabled(pPr, 'pageBreakBefore');
+}
+
+function hasInlinePageBreak(paraXml: string): boolean {
+  return /<w:br\b[^>]*w:type=["']page["'][^>]*\/?\s*>/i.test(paraXml);
+}
+
 function codeParagraphMeta(paraXml: string): { isCode: boolean; language?: string } {
   const fromStyle = parseCodeStyleId(paragraphStyleId(paraXml));
   if (fromStyle.isCode) return fromStyle;
-  // Fallback for older emits that only set Consolas without ADPCode style.
   if (isListItem(paraXml) || headingLevel(paraXml)) return { isCode: false };
   if (!isMonospaceOnlyParagraph(paraXml)) return { isCode: false };
   return { isCode: true };
@@ -428,7 +496,6 @@ function isMonospaceOnlyParagraph(paraXml: string): boolean {
       ...m[0].matchAll(/w:(?:ascii|hAnsi|cs)="([^"]+)"/g),
       ...m[0].matchAll(/w:(?:ascii|hAnsi|cs)='([^']+)'/g),
     ].map((fm) => fm[1]);
-    // Runs without an explicit font use the theme/default face — not monospace.
     if (!fonts.length) return false;
     if (!fonts.every((f) => isMonospaceFont(f))) return false;
   }
@@ -468,15 +535,14 @@ function isQuoteParagraph(paraXml: string): boolean {
 }
 
 function listLevel(paraXml: string): number {
-  const m = /<w:ilvl\b[^>]*w:val="(\d+)"/.exec(paraXml);
-  return m ? Number(m[1]) : 0;
+  const n = numberingValue(paraXml.match(/<w:ilvl\b[^>]*>/)?.[0]);
+  return n !== undefined && n >= 0 && n <= 8 ? n : 0;
 }
 
 function isDropCap(paraXml: string): boolean {
   return /w:dropCap="/.test(paraXml) || /w:dropCap='/.test(paraXml);
 }
 
-/** Compact nested table for embedding in a cell (no `|` — keeps parent GFM table stable). */
 function compactTableText(rows: string[][]): string {
   return rows
     .map((r) => r.map((c) => c.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · '))
@@ -484,54 +550,78 @@ function compactTableText(rows: string[][]): string {
     .join(' / ');
 }
 
-function parseTableRows(tblXml: string): string[][] {
-  const rows: string[][] = [];
-  // Walk top-level rows only via balanced scan inside tbl
-  const inner = tblXml.replace(/^<w:tbl\b[^>]*>/, '').replace(/<\/w:tbl>$/, '');
-  let i = 0;
-  while (i < inner.length) {
-    const trAt = inner.indexOf('<w:tr', i);
-    if (trAt < 0) break;
-    const after = inner.charAt(trAt + 5);
-    if (after && !/[\s/>]/.test(after)) {
-      i = trAt + 5;
-      continue;
-    }
-    const trEnd = findBalancedEnd(inner, trAt, 'tr');
-    if (trEnd < 0) {
-      i = trAt + 1;
-      continue;
-    }
-    const trXml = inner.slice(trAt, trEnd);
-    const cells: string[] = [];
-    let j = 0;
-    const trInner = trXml;
-    while (j < trInner.length) {
-      const tcAt = trInner.indexOf('<w:tc', j);
-      if (tcAt < 0) break;
-      const afterTc = trInner.charAt(tcAt + 5);
-      if (afterTc && !/[\s/>]/.test(afterTc)) {
-        j = tcAt + 5;
-        continue;
-      }
-      const tcEnd = findBalancedEnd(trInner, tcAt, 'tc');
-      if (tcEnd < 0) {
-        j = tcAt + 1;
-        continue;
-      }
-      cells.push(parseCellText(trInner.slice(tcAt, tcEnd)));
-      j = tcEnd;
-    }
-    if (cells.length) rows.push(cells);
-    i = trEnd;
-  }
-  return rows;
+function normalizeMediaTarget(target: string): string {
+  const cleaned = target.replace(/^\/+/, '').replace(/^\.\/+/, '');
+  if (cleaned.startsWith('word/')) return cleaned;
+  return `word/${cleaned}`;
 }
 
-function parseCellText(tcXml: string): string {
-  const parts: string[] = [];
-  // Remove tcPr
-  let rest = tcXml.replace(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/, '');
+function parseParagraphImages(paraXml: string, ctx: ParseCtx): ContentBlock[] {
+  if (!ctx.media?.size) return [];
+  const images: ContentBlock[] = [];
+  const drawingRe = /<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>/g;
+  let m: RegExpExecArray | null;
+  while ((m = drawingRe.exec(paraXml)) !== null) {
+    const drawing = m[0];
+    const blip = /<a:blip\b[^>]*>/i.exec(drawing)?.[0];
+    const rId = blip ? attr(blip, 'r:embed') : undefined;
+    if (!rId) continue;
+    const relTarget = ctx.rels.get(rId);
+    if (!relTarget) continue;
+    const normPath = normalizeMediaTarget(relTarget);
+    const entry = ctx.media.get(normPath);
+    if (!entry) continue;
+
+    const docPr = /<wp:docPr\b[^>]*>/i.exec(drawing)?.[0];
+    const alt =
+      (docPr && (attr(docPr, 'descr') || attr(docPr, 'title') || attr(docPr, 'name'))) ||
+      undefined;
+
+    const extent = /<wp:extent\b[^>]*>/i.exec(drawing)?.[0];
+    const cx = extent ? Number(attr(extent, 'cx')) : NaN;
+    const cy = extent ? Number(attr(extent, 'cy')) : NaN;
+    const width = Number.isFinite(cx) && cx > 0 ? Math.max(1, Math.round(cx / 9525)) : undefined;
+    const height = Number.isFinite(cy) && cy > 0 ? Math.max(1, Math.round(cy / 9525)) : undefined;
+
+    images.push({
+      type: 'image',
+      src: entry.dataUri,
+      mediaType: entry.mediaType,
+      ...(alt ? { alt } : {}),
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+    });
+  }
+  return images;
+}
+
+function parseTcProps(tcXml: string): { colspan: number; vMerge?: 'restart' | 'continue' } {
+  const tcPr = /<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/.exec(tcXml)?.[0] ?? '';
+  const spanStr =
+    /<w:gridSpan\b[^>]*w:val="(\d+)"/i.exec(tcPr)?.[1] ??
+    /<w:gridSpan\b[^>]*w:val='(\d+)'/i.exec(tcPr)?.[1];
+  const colspan = spanStr ? Math.max(1, Number(spanStr)) : 1;
+
+  const vMergeTag = /<w:vMerge\b([^>]*)>/i.exec(tcPr);
+  let vMerge: 'restart' | 'continue' | undefined;
+  if (vMergeTag) {
+    const val =
+      /w:val="([^"]*)"/i.exec(vMergeTag[1])?.[1]?.toLowerCase() ??
+      /w:val='([^']*)'/i.exec(vMergeTag[1])?.[1]?.toLowerCase();
+    vMerge = val === 'restart' ? 'restart' : 'continue';
+  }
+  return { colspan, vMerge };
+}
+
+function parseCellRich(
+  tcXml: string,
+  ctx: ParseCtx
+): { text: string; runs: InlineRun[]; align?: TextAlign } {
+  const textParts: string[] = [];
+  const runs: InlineRun[] = [];
+  let align: TextAlign | undefined;
+
+  const rest = tcXml.replace(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/, '');
   let i = 0;
   while (i < rest.length) {
     const tblAt = rest.indexOf('<w:tbl', i);
@@ -548,9 +638,14 @@ function parseCellText(tcXml: string): string {
         i = tblAt + 1;
         continue;
       }
-      const nestedRows = parseTableRows(rest.slice(tblAt, end));
+      const nestedTable = parseTable(rest.slice(tblAt, end), ctx);
+      const nestedRows = nestedTable.type === 'table' ? nestedTable.rows : [];
       const compact = compactTableText(nestedRows);
-      if (compact) parts.push(compact);
+      if (compact) {
+        if (runs.length) runs.push({ text: '\n' });
+        runs.push({ text: compact });
+        textParts.push(compact);
+      }
       i = end;
     } else {
       const after = rest.charAt(pAt + 4);
@@ -563,28 +658,143 @@ function parseCellText(tcXml: string): string {
         i = pAt + 1;
         continue;
       }
-      const text = extractRunTexts(rest.slice(pAt, end)).replace(/\t/g, ' ').trim();
-      if (text) parts.push(text);
+      const pXml = rest.slice(pAt, end);
+      if (!align) align = paragraphAlign(pXml);
+      const pRuns = parseParagraphRuns(pXml, ctx.charStyles, ctx.rels);
+      const pText = pRuns.map((r) => r.text).join('').replace(/\t/g, ' ').trim();
+      if (pText) {
+        if (runs.length) runs.push({ text: '\n' });
+        runs.push(...pRuns);
+        textParts.push(pText);
+      }
       i = end;
     }
   }
-  return parts.join(' ').trim();
+  return {
+    text: textParts.join(' ').trim(),
+    runs,
+    ...(align ? { align } : {}),
+  };
 }
 
-function parseTable(tblXml: string): ContentBlock {
-  return { type: 'table', rows: parseTableRows(tblXml) };
+function parseTable(tblXml: string, ctx: ParseCtx): ContentBlock {
+  const firstRow = tblXml.search(/<w:tr\b/);
+  const opening = firstRow < 0 ? tblXml : tblXml.slice(0, firstRow);
+  const properties = /<w:tblPr\b[^>]*>([\s\S]*?)<\/w:tblPr>/.exec(opening)?.[1] ?? '';
+  const caption = attr(properties.match(/<w:tblCaption\b[^>]*>/)?.[0] ?? '', 'w:val');
+  const flatRows: string[][] = [];
+  const richRows: TableCell[][] = [];
+  let headerRows = 0;
+  let stillInHeader = true;
+
+  const activeVMerge = new Map<number, { cell: TableCell; colspan: number }>();
+
+  const inner = tblXml.replace(/^<w:tbl\b[^>]*>/, '').replace(/<\/w:tbl>$/, '');
+  let i = 0;
+  while (i < inner.length) {
+    const trAt = inner.indexOf('<w:tr', i);
+    if (trAt < 0) break;
+    const after = inner.charAt(trAt + 5);
+    if (after && !/[\s/>]/.test(after)) {
+      i = trAt + 5;
+      continue;
+    }
+    const trEnd = findBalancedEnd(inner, trAt, 'tr');
+    if (trEnd < 0) {
+      i = trAt + 1;
+      continue;
+    }
+    const trXml = inner.slice(trAt, trEnd);
+    const trPr = /<w:trPr\b[^>]*>[\s\S]*?<\/w:trPr>/.exec(trXml)?.[0] ?? '';
+    const isHeaderRow = isOnOffEnabled(trPr, 'tblHeader');
+    if (stillInHeader && isHeaderRow) {
+      headerRows++;
+    } else {
+      stillInHeader = false;
+    }
+
+    const rowFlat: string[] = [];
+    const rowRich: TableCell[] = [];
+    let colIdx = 0;
+    let j = 0;
+    while (j < trXml.length) {
+      const tcAt = trXml.indexOf('<w:tc', j);
+      if (tcAt < 0) break;
+      const afterTc = trXml.charAt(tcAt + 5);
+      if (afterTc && !/[\s/>]/.test(afterTc)) {
+        j = tcAt + 5;
+        continue;
+      }
+      const tcEnd = findBalancedEnd(trXml, tcAt, 'tc');
+      if (tcEnd < 0) {
+        j = tcAt + 1;
+        continue;
+      }
+      const tcXml = trXml.slice(tcAt, tcEnd);
+      const { colspan, vMerge } = parseTcProps(tcXml);
+
+      if (vMerge === 'continue') {
+        const origin = activeVMerge.get(colIdx);
+        if (origin) {
+          origin.cell.rowspan = (origin.cell.rowspan ?? 1) + 1;
+        }
+        rowFlat.push('');
+        colIdx += colspan;
+        j = tcEnd;
+        continue;
+      }
+
+      const parsed = parseCellRich(tcXml, ctx);
+      const cell: TableCell = {
+        text: parsed.text,
+        ...(parsed.runs.length ? { runs: parsed.runs } : {}),
+        ...(colspan > 1 ? { colspan } : {}),
+        ...(isHeaderRow ? { isHeader: true } : {}),
+        ...(parsed.align ? { align: parsed.align } : {}),
+      };
+
+      if (vMerge === 'restart') {
+        for (let c = colIdx; c < colIdx + colspan; c++) {
+          activeVMerge.set(c, { cell, colspan });
+        }
+      } else {
+        for (let c = colIdx; c < colIdx + colspan; c++) {
+          activeVMerge.delete(c);
+        }
+      }
+
+      rowRich.push(cell);
+      rowFlat.push(parsed.text);
+      colIdx += colspan;
+      j = tcEnd;
+    }
+
+    if (rowFlat.length || rowRich.length) {
+      flatRows.push(rowFlat);
+      richRows.push(rowRich);
+    }
+    i = trEnd;
+  }
+
+  return {
+    type: 'table',
+    rows: flatRows,
+    cells: richRows,
+    ...(caption ? { caption } : {}),
+    ...(headerRows > 0 ? { headerRows } : {}),
+  };
 }
 
 type ParseCtx = {
   charStyles: Map<string, CharStyleFlags>;
   numbering: NumberingIndex;
   rels: Map<string, string>;
+  media?: Map<string, DocxMediaEntry>;
 };
 
 function paraToBlock(paraXml: string, ctx: ParseCtx): ContentBlock | null {
   const codeMeta = codeParagraphMeta(paraXml);
   if (codeMeta.isCode) {
-    // Keep blank lines inside fenced code (do not trim to empty→null).
     const text = extractRunTexts(paraXml).replace(/\r\n/g, '\n');
     return {
       type: 'code',
@@ -594,7 +804,6 @@ function paraToBlock(paraXml: string, ctx: ParseCtx): ContentBlock | null {
   }
 
   const runs = parseParagraphRuns(paraXml, ctx.charStyles, ctx.rels);
-  // TOC: take text before tab (page number after)
   const tocLvl = tocLevel(paraXml);
   if (tocLvl != null) {
     const plain = runs
@@ -617,12 +826,20 @@ function paraToBlock(paraXml: string, ctx: ParseCtx): ContentBlock | null {
   const plain = runs.map((r) => r.text).join('').trim();
   if (!plain && !isListItem(paraXml)) return null;
 
+  const align = paragraphAlign(paraXml);
+  const layout = align ? { align } : undefined;
+
   const level = headingLevel(paraXml);
   if (level) {
-    return { type: 'heading', level, runs: runs.length ? runs : [{ text: plain }] };
+    return {
+      type: 'heading',
+      level,
+      runs: runs.length ? runs : [{ text: plain }],
+      ...(layout ? { layout } : {}),
+    };
   }
   if (isListItem(paraXml)) {
-    const ordered = isOrderedList(paraXml, ctx.numbering);
+    const ordered = paragraphNumbering(paraXml, ctx.numbering)?.ordered;
     return {
       type: 'list_item',
       level: listLevel(paraXml),
@@ -631,21 +848,22 @@ function paraToBlock(paraXml: string, ctx: ParseCtx): ContentBlock | null {
     };
   }
   if (!plain) return null;
-  return { type: 'paragraph', runs };
+  return { type: 'paragraph', runs, ...(layout ? { layout } : {}) };
 }
 
 function parseNotesXml(
   xml: string | undefined,
-  kind: 'footnote' | 'endnote'
-): Array<{ id: string; text: string }> {
+  kind: 'footnote' | 'endnote',
+  ctx: ParseCtx
+): Array<Extract<ContentBlock, { type: 'footnote_def' }>> {
   if (!xml) return [];
   const tag = kind === 'footnote' ? 'footnote' : 'endnote';
-  // Do not let self-closing separator tags swallow the next real note.
+  const prefix = kind === 'footnote' ? 'fn' : 'en';
   const re = new RegExp(
     `<w:${tag}\\b(?![^>]*/>)[^>]*>([\\s\\S]*?)<\\/w:${tag}>`,
     'g'
   );
-  const out: Array<{ id: string; text: string }> = [];
+  const out: Array<Extract<ContentBlock, { type: 'footnote_def' }>> = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
     const open = m[0].slice(0, m[0].indexOf('>') + 1);
@@ -653,29 +871,59 @@ function parseNotesXml(
     if (type === 'separator' || type === 'continuationSeparator') continue;
     const id = attr(open, 'w:id');
     if (id == null || id === '-1' || id === '0') continue;
-    const text = extractRunTexts(m[1]).replace(/\s+/g, ' ').trim();
-    if (text) out.push({ id, text });
+
+    const noteBlocks: ContentBlock[] = [];
+    for (const part of iterBodyParts(m[1])) {
+      if (part.kind === 'p') {
+        const runs = parseParagraphRuns(part.xml, ctx.charStyles, ctx.rels);
+        const cleanedText = runs.map((r) => r.text).join('').replace(/\s+/g, ' ').trim();
+        if (cleanedText) {
+          noteBlocks.push({ type: 'paragraph', runs });
+        }
+      }
+    }
+    if (!noteBlocks.length) {
+      const fallback = extractRunTexts(m[1]).replace(/\s+/g, ' ').trim();
+      if (fallback) noteBlocks.push({ type: 'paragraph', runs: [{ text: fallback }] });
+    }
+    if (noteBlocks.length) {
+      out.push({ type: 'footnote_def', id: `${prefix}${id}`, blocks: noteBlocks });
+    }
   }
   return out;
 }
 
-/** Parse DOCX package parts into structural blocks. */
 export function parseDocxBlocksFromPackage(parts: DocxPackageParts): ContentBlock[] {
   const ctx: ParseCtx = {
     charStyles: parseCharStyles(parts.stylesXml),
     numbering: parseNumbering(parts.numberingXml),
     rels: parseRels(parts.relsXml),
+    media: parts.media,
   };
 
   const body = extractBodyInner(parts.documentXml);
   const blocks: ContentBlock[] = [];
   let dropCapBuf = '';
+  let previousCaption: ContentBlock | undefined;
+  const activeNumbering = new Map<number, string>();
 
   for (const part of iterBodyParts(body)) {
+    const candidate = previousCaption;
+    previousCaption = undefined;
     if (part.kind === 'tbl') {
       dropCapBuf = '';
-      const table = parseTable(part.xml);
-      if (table.type === 'table' && table.rows.length) blocks.push(table);
+      activeNumbering.clear();
+      const table = parseTable(part.xml, ctx);
+      if (table.type === 'table' && table.rows.length) {
+        // A Word Caption paragraph matching its own table's native title is
+        // the visible form of the same caption, not a second content block.
+        if (table.caption && candidate?.type === 'paragraph' &&
+            blocks.at(-1) === candidate &&
+            candidate.runs.map((r) => r.text).join('').trim() === table.caption.trim()) {
+          blocks.pop();
+        }
+        blocks.push(table);
+      }
       continue;
     }
 
@@ -685,8 +933,21 @@ export function parseDocxBlocksFromPackage(parts: DocxPackageParts): ContentBloc
       continue;
     }
 
+    if (hasPageBreakBefore(part.xml)) {
+      blocks.push({ type: 'page_break' });
+    }
+
+    const images = parseParagraphImages(part.xml, ctx);
     const block = paraToBlock(part.xml, ctx);
-    if (!block) continue;
+
+    if (!block) {
+      if (images.length) {
+        blocks.push(...images);
+      } else if (hasInlinePageBreak(part.xml)) {
+        blocks.push({ type: 'page_break' });
+      }
+      continue;
+    }
 
     let next: ContentBlock = block;
     if (dropCapBuf && (block.type === 'paragraph' || block.type === 'list_item')) {
@@ -702,6 +963,24 @@ export function parseDocxBlocksFromPackage(parts: DocxPackageParts): ContentBloc
       dropCapBuf = '';
     }
 
+    if (next.type === 'list_item') {
+      const number = paragraphNumbering(part.xml, ctx.numbering);
+      const previous = activeNumbering.get(next.level);
+      for (const activeDepth of activeNumbering.keys()) {
+        if (activeDepth > next.level) activeNumbering.delete(activeDepth);
+      }
+      if (number?.ordered) {
+        if (number.id !== previous && (number.start !== 1 || previous !== undefined)) {
+          next = { ...next, start: number.start };
+        }
+        activeNumbering.set(next.level, number.id);
+      } else {
+        activeNumbering.delete(next.level);
+      }
+    } else {
+      activeNumbering.clear();
+    }
+
     if (
       isQuoteParagraph(part.xml) &&
       (next.type === 'paragraph' || next.type === 'heading')
@@ -709,30 +988,28 @@ export function parseDocxBlocksFromPackage(parts: DocxPackageParts): ContentBloc
       blocks.push({ type: 'blockquote', blocks: [next] });
     } else {
       blocks.push(next);
+      if (next.type === 'paragraph' && !images.length &&
+          /^Caption$/i.test(paragraphStyleId(part.xml) ?? '')) {
+        previousCaption = next;
+      }
+    }
+
+    if (images.length) {
+      blocks.push(...images);
+    }
+    if (hasInlinePageBreak(part.xml)) {
+      blocks.push({ type: 'page_break' });
     }
   }
 
-  const footnotes = parseNotesXml(parts.footnotesXml, 'footnote');
-  const endnotes = parseNotesXml(parts.endnotesXml, 'endnote');
-  if (footnotes.length || endnotes.length) {
-    for (const fn of footnotes) {
-      blocks.push({
-        type: 'paragraph',
-        runs: [{ text: `[^fn${fn.id}]: ${fn.text}` }],
-      });
-    }
-    for (const en of endnotes) {
-      blocks.push({
-        type: 'paragraph',
-        runs: [{ text: `[^en${en.id}]: ${en.text}` }],
-      });
-    }
-  }
+  const footnotes = parseNotesXml(parts.footnotesXml, 'footnote', ctx);
+  const endnotes = parseNotesXml(parts.endnotesXml, 'endnote', ctx);
+  if (footnotes.length) blocks.push(...footnotes);
+  if (endnotes.length) blocks.push(...endnotes);
 
   return coalesceAdjacentBlockquotes(blocks);
 }
 
-/** Parse word/document.xml only (no styles/numbering/links/notes). */
 export function parseDocxBlocksFromXml(xml: string): ContentBlock[] {
   return parseDocxBlocksFromPackage({ documentXml: xml });
 }
@@ -760,6 +1037,24 @@ export async function docxStructuredFromZip(zip: JSZip): Promise<DocxStructured>
     const f = zip.file(path);
     return f ? f.async('string') : undefined;
   };
+
+  const media = new Map<string, DocxMediaEntry>();
+  const mediaEntries = Object.keys(zip.files).filter(
+    (p) => /^word\/media\/[^/]+$/i.test(p) && !zip.files[p].dir
+  );
+  for (const mediaPath of mediaEntries) {
+    const ext = mediaPath.split('.').pop()?.toLowerCase() ?? '';
+    const mediaType = MEDIA_MIME_BY_EXT[ext];
+    if (!mediaType) continue;
+    const f = zip.file(mediaPath);
+    if (!f) continue;
+    const b64 = await f.async('base64');
+    media.set(mediaPath, {
+      mediaType,
+      dataUri: `data:${mediaType};base64,${b64}`,
+    });
+  }
+
   return docxStructuredFromPackage({
     documentXml,
     stylesXml: await load('word/styles.xml'),
@@ -767,5 +1062,6 @@ export async function docxStructuredFromZip(zip: JSZip): Promise<DocxStructured>
     relsXml: await load('word/_rels/document.xml.rels'),
     footnotesXml: await load('word/footnotes.xml'),
     endnotesXml: await load('word/endnotes.xml'),
+    media,
   });
 }

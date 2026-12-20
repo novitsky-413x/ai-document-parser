@@ -4,12 +4,14 @@ import type {
   InlineRun,
   PptxStructured,
   SpreadsheetStructured,
+  TableCell,
 } from '../types.js';
 import type {
   CanonicalDocument,
   CanonicalFlowBlock,
   CanonicalInline,
   CanonicalPresentation,
+  CanonicalTableCell,
   CanonicalWorkbook,
   ParsedCanonical,
 } from './types.js';
@@ -46,7 +48,7 @@ function listToContentBlocks(
   depth: number
 ): ContentBlock[] {
   const out: ContentBlock[] = [];
-  for (const item of list.items) {
+  for (const [itemIdx, item] of list.items.entries()) {
     const runs: InlineRun[] = [];
     for (const x of item) {
       if (x.type === 'paragraph' || x.type === 'heading') {
@@ -55,7 +57,13 @@ function listToContentBlocks(
       }
     }
     if (runs.length) {
-      out.push({ type: 'list_item', level: depth, ordered: list.ordered, runs });
+      out.push({
+        type: 'list_item',
+        level: depth,
+        ordered: list.ordered,
+        runs,
+        ...(itemIdx === 0 && list.start !== undefined ? { start: list.start } : {}),
+      });
     }
     for (const x of item) {
       if (x.type === 'list') out.push(...listToContentBlocks(x, depth + 1));
@@ -67,16 +75,51 @@ function listToContentBlocks(
   return out;
 }
 
+export function canonicalCellToTableCell(c: CanonicalTableCell): TableCell {
+  const cell: TableCell = { text: c.text };
+  if (c.runs?.length) cell.runs = c.runs;
+  if (c.colspan && c.colspan > 1) cell.colspan = c.colspan;
+  if (c.rowspan && c.rowspan > 1) cell.rowspan = c.rowspan;
+  if (c.isHeader) cell.isHeader = true;
+  if (c.align) cell.align = c.align;
+  return cell;
+}
+
+function tableCellToCanonical(c: TableCell): CanonicalTableCell {
+  const cell: CanonicalTableCell = { text: c.text };
+  if (c.runs?.length) cell.runs = c.runs;
+  if (c.colspan && c.colspan > 1) cell.colspan = c.colspan;
+  if (c.rowspan && c.rowspan > 1) cell.rowspan = c.rowspan;
+  if (c.isHeader) cell.isHeader = true;
+  if (c.align) cell.align = c.align;
+  return cell;
+}
+
 function flowBlockToContentBlock(b: CanonicalFlowBlock): ContentBlock[] {
   switch (b.type) {
     case 'heading':
-      return [{ type: 'heading', level: b.level, runs: b.runs }];
+      return [{ type: 'heading', level: b.level, runs: b.runs, ...(b.layout ? { layout: b.layout } : {}) }];
     case 'paragraph':
-      return [{ type: 'paragraph', runs: b.runs }];
+      return [{ type: 'paragraph', runs: b.runs, ...(b.layout ? { layout: b.layout } : {}) }];
     case 'code':
       return [{ type: 'code', text: b.text, language: b.language }];
     case 'thematic_break':
       return [{ type: 'thematic_break' }];
+    case 'page_break':
+      return [{ type: 'page_break' }];
+    case 'image':
+      return [
+        {
+          type: 'image',
+          src: b.src,
+          ...(b.alt !== undefined ? { alt: b.alt } : {}),
+          ...(b.mediaType ? { mediaType: b.mediaType } : {}),
+          ...(b.width ? { width: b.width } : {}),
+          ...(b.height ? { height: b.height } : {}),
+        },
+      ];
+    case 'footnote_def':
+      return [{ type: 'footnote_def', id: b.id, blocks: b.blocks.flatMap(flowBlockToContentBlock) }];
     case 'list':
       return listToContentBlocks(b, 0);
     case 'table':
@@ -84,6 +127,9 @@ function flowBlockToContentBlock(b: CanonicalFlowBlock): ContentBlock[] {
         {
           type: 'table',
           rows: b.rows.map((row) => row.map((c) => c.text)),
+          cells: b.rows.map((row) => row.map(canonicalCellToTableCell)),
+          ...(b.headerRows !== undefined ? { headerRows: b.headerRows } : {}),
+          ...(b.caption ? { caption: b.caption } : {}),
         },
       ];
     case 'blockquote':
@@ -186,59 +232,65 @@ export function canonicalToStructured(doc: CanonicalDocument): Record<string, un
   return presentationToPptxStructured(doc) as unknown as Record<string, unknown>;
 }
 
-type FlatListItem = { level: number; ordered?: boolean; runs: InlineRun[] };
+type FlatListItem = { level: number; ordered?: boolean; start?: number; runs: InlineRun[] };
 
-/** Build a (possibly nested) canonical list from flat list items with levels. */
-function buildNestedList(
+/** Build one or more (possibly nested) canonical lists from flat list items with levels. */
+function buildNestedLists(
   items: FlatListItem[],
   depth: number
-): Extract<CanonicalFlowBlock, { type: 'list' }> {
-  const list: Extract<CanonicalFlowBlock, { type: 'list' }> = {
-    type: 'list',
-    ordered: items[0]?.ordered,
-    items: [],
-  };
+): Array<Extract<CanonicalFlowBlock, { type: 'list' }>> {
+  const lists: Array<Extract<CanonicalFlowBlock, { type: 'list' }>> = [];
   let i = 0;
   while (i < items.length) {
-    if (items[i].level <= depth) {
-      list.items.push([{ type: 'paragraph', runs: items[i].runs }]);
-      i++;
-    } else {
-      const sub: FlatListItem[] = [];
-      while (i < items.length && items[i].level > depth) {
-        sub.push(items[i]);
+    const curOrdered = Boolean(items[i].ordered);
+    const list: Extract<CanonicalFlowBlock, { type: 'list' }> = {
+      type: 'list',
+      ordered: curOrdered || undefined,
+      items: [],
+    };
+    if (items[i].level <= depth && items[i].start !== undefined) list.start = items[i].start;
+    while (i < items.length) {
+      if (items[i].level <= depth) {
+        if (list.items.length > 0 && (Boolean(items[i].ordered) !== curOrdered || items[i].start !== undefined)) {
+          break;
+        }
+        list.items.push([{ type: 'paragraph', runs: items[i].runs }]);
         i++;
+      } else {
+        const sub: FlatListItem[] = [];
+        while (i < items.length && items[i].level > depth) {
+          sub.push(items[i]);
+          i++;
+        }
+        const nestedLists = buildNestedLists(sub, depth + 1);
+        if (list.items.length) list.items[list.items.length - 1].push(...nestedLists);
+        else list.items.push(nestedLists);
       }
-      const nested = buildNestedList(sub, depth + 1);
-      if (list.items.length) list.items[list.items.length - 1].push(nested);
-      else list.items.push([nested]);
     }
+    lists.push(list);
   }
-  return list;
+  return lists;
 }
 
 export function contentBlocksToFlow(blocks: ContentBlock[]): CanonicalFlowBlock[] {
   const out: CanonicalFlowBlock[] = [];
   let listBuf: FlatListItem[] = [];
-  let listOrdered: boolean | undefined;
 
   const flushList = () => {
     if (listBuf.length) {
-      out.push(buildNestedList(listBuf, 0));
+      out.push(...buildNestedLists(listBuf, 0));
       listBuf = [];
-      listOrdered = undefined;
     }
   };
 
   for (const b of blocks) {
     if (b.type === 'list_item') {
-      // A new top-level item with a different ordered flag starts a new list;
-      // nested items keep the surrounding list.
-      if (listBuf.length && b.level === 0 && listOrdered !== b.ordered) {
-        flushList();
-      }
-      if (!listBuf.length) listOrdered = b.ordered;
-      listBuf.push({ level: Math.max(0, b.level), ordered: b.ordered, runs: b.runs });
+      listBuf.push({
+        level: Math.max(0, b.level),
+        ordered: b.ordered,
+        ...(b.start !== undefined ? { start: b.start } : {}),
+        runs: b.runs,
+      });
       continue;
     }
     flushList();
@@ -251,13 +303,35 @@ export function contentBlocksToFlow(blocks: ContentBlock[]): CanonicalFlowBlock[
       });
     else if (b.type === 'paragraph')
       out.push({ type: 'paragraph', runs: b.runs, ...(b.layout ? { layout: b.layout } : {}) });
-    else if (b.type === 'table')
+    else if (b.type === 'table') {
+      const rows: CanonicalTableCell[][] = b.cells?.length
+        ? b.cells.map((row) => row.map(tableCellToCanonical))
+        : b.rows.map((row, rIdx) =>
+            row.map((text) => ({ text, ...(rIdx === 0 ? { isHeader: true } : {}) }))
+          );
       out.push({
         type: 'table',
-        headerRows: 1,
-        rows: b.rows.map((row) => row.map((text) => ({ text }))),
+        headerRows: b.headerRows ?? (b.cells ? undefined : 1),
+        ...(b.caption ? { caption: b.caption } : {}),
+        rows,
       });
-    else if (b.type === 'thematic_break') out.push({ type: 'thematic_break' });
+    } else if (b.type === 'thematic_break') out.push({ type: 'thematic_break' });
+    else if (b.type === 'page_break') out.push({ type: 'page_break' });
+    else if (b.type === 'image')
+      out.push({
+        type: 'image',
+        src: b.src,
+        ...(b.alt !== undefined ? { alt: b.alt } : {}),
+        ...(b.mediaType ? { mediaType: b.mediaType } : {}),
+        ...(b.width ? { width: b.width } : {}),
+        ...(b.height ? { height: b.height } : {}),
+      });
+    else if (b.type === 'footnote_def')
+      out.push({
+        type: 'footnote_def',
+        id: b.id,
+        blocks: contentBlocksToFlow(b.blocks),
+      });
     else if (b.type === 'code') out.push({ type: 'code', text: b.text, language: b.language });
     else if (b.type === 'blockquote')
       out.push({ type: 'blockquote', blocks: contentBlocksToFlow(b.blocks) });

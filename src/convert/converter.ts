@@ -36,6 +36,7 @@ import { emitEpubFromFlow } from '../parse/epub.js';
 import { emitFb2FromFlow } from '../parse/fb2.js';
 import { writeDocxFromBlocks } from '../write/docx-structured.js';
 import { writeOdtFromBlocks } from '../write/odt.js';
+import { analyzeConversionLosses, fidelityFromLosses } from './lossiness.js';
 
 const FORMAT_MAP: Record<string, ConvertFormat | 'text'> = {
   md: 'md',
@@ -87,7 +88,7 @@ export async function convertDocument(
       const ext = input.toLowerCase();
       if (ext.endsWith('.md') || ext.endsWith('.markdown')) {
         const raw = (await readFile(input, 'utf8')).replace(/\r\n/g, '\n');
-        return { value: raw, messages: [], format: 'md' };
+        return { value: raw, messages: [], format: 'md', losses: [], fidelity: 'lossless' };
       }
     }
 
@@ -107,7 +108,7 @@ export async function convertDocument(
     if (dest === 'md' && parsed.format === 'md') {
       const raw = (parsed.structured as { raw?: string } | undefined)?.raw;
       if (typeof raw === 'string') {
-        return { value: raw.replace(/\r\n/g, '\n'), messages: parsed.warnings ?? [], format: 'md' };
+        return { value: raw.replace(/\r\n/g, '\n'), messages: parsed.warnings ?? [], format: 'md', losses: [], fidelity: 'lossless' };
       }
     }
 
@@ -143,20 +144,22 @@ async function emitBinaryFlow(
   messages: ConvertResult['messages'],
   title?: string
 ): Promise<ConvertResult> {
+  const losses = analyzeConversionLosses(blocks, dest);
+  const fidelity = fidelityFromLosses(losses);
   const flow = contentBlocksToFlow(blocks);
   if (dest === 'rtf') {
-    return { value: emitRtfFromFlow(flow), messages, format: 'rtf' };
+    return { value: emitRtfFromFlow(flow), messages, format: 'rtf', losses, fidelity };
   }
   if (dest === 'epub') {
-    return { value: await emitEpubFromFlow(flow, title), messages, format: 'epub' };
+    return { value: await emitEpubFromFlow(flow, title), messages, format: 'epub', losses, fidelity };
   }
   if (dest === 'fb2') {
-    return { value: emitFb2FromFlow(flow, title), messages, format: 'fb2' };
+    return { value: emitFb2FromFlow(flow, title), messages, format: 'fb2', losses, fidelity };
   }
   if (dest === 'docx') {
-    return { value: await writeDocxFromBlocks(flow), messages, format: 'docx' };
+    return { value: await writeDocxFromBlocks(flow), messages, format: 'docx', losses, fidelity };
   }
-  return { value: await writeOdtFromBlocks(flow), messages, format: 'odt' };
+  return { value: await writeOdtFromBlocks(flow), messages, format: 'odt', losses, fidelity };
 }
 
 function emitRich(
@@ -166,27 +169,29 @@ function emitRich(
   plainFallback: string,
   title?: string
 ): ConvertResult | Promise<ConvertResult> {
+  if (isFlowFileTarget(dest)) {
+    return emitBinaryFlow(blocks, dest, messages, title);
+  }
+  const losses = analyzeConversionLosses(blocks, dest);
+  const fidelity = fidelityFromLosses(losses);
   if (dest === 'md') {
-    return { value: emitMarkdownFromBlocks(blocks), messages, format: 'md' };
+    return { value: emitMarkdownFromBlocks(blocks), messages, format: 'md', losses, fidelity };
   }
   if (dest === 'html') {
-    return { value: emitHtmlFromBlocks(blocks), messages, format: 'html' };
+    return { value: emitHtmlFromBlocks(blocks), messages, format: 'html', losses, fidelity };
   }
   if (dest === 'text') {
-    return { value: emitText(plainFallback), messages, format: 'text' };
+    return { value: emitText(plainFallback), messages, format: 'text', losses, fidelity };
   }
   if (dest === 'chunks') {
-    return { value: chunkText(plainFallback, blocks), messages, format: 'chunks' };
+    return { value: chunkText(plainFallback, blocks), messages, format: 'chunks', losses, fidelity };
   }
   if (dest === 'csv') {
     const csv = plainFallback
       .split('\n')
       .map((line) => csvEscapeCell(line))
       .join('\n');
-    return { value: csv, messages, format: 'csv' };
-  }
-  if (isFlowFileTarget(dest)) {
-    return emitBinaryFlow(blocks, dest, messages, title);
+    return { value: csv, messages, format: 'csv', losses, fidelity };
   }
   throw new DocumentError('UNSUPPORTED_FORMAT', `Unsupported convert target: ${dest}`);
 }
@@ -224,7 +229,7 @@ async function emitFromParsed(
     return rich instanceof Promise ? rich : rich;
   }
 
-  if (format === 'csv') {
+  if (format === 'csv' || format === 'tsv') {
     const rows =
       (parsed.structured as { rows?: string[][] } | undefined)?.rows ?? [];
     const csvText = rows.map((row) => row.map(csvEscapeCell).join(',')).join('\n');
@@ -248,6 +253,10 @@ async function emitFromParsed(
       return rich instanceof Promise ? rich : rich;
     }
     return emitFromParagraphs(structured.paragraphs ?? paragraphsOf(parsed), dest, messages);
+  }
+
+  if (format === 'eml') {
+    return emitFromParagraphs(paragraphsOf(parsed), dest, messages);
   }
 
   if (format === 'doc') {

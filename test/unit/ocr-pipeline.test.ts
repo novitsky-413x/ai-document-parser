@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { OcrProvider, OcrRuntime } from '../../src/types.js';
-import { ocrImageFile, ocrPdfPages, tesseractRecognizeArgs } from '../../src/parse/pdf-ocr.js';
+import { createTesseractOcrProvider, ocrImageFile, ocrPdfPages, tesseractRecognizeArgs } from '../../src/parse/pdf-ocr.js';
 import { languageFlag } from '../../src/parse/ocr-options.js';
 
 const tsv = [
@@ -28,6 +28,28 @@ function fakeRuntime(): OcrRuntime {
     source: 'path',
   };
 }
+
+test('default OCR runner cancels a spawned child and settles as ABORTED', { timeout: 5000 }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'adp-ocr-cancel-'));
+  const childScript = path.join(dir, 'child.cjs');
+  try {
+    await writeFile(childScript, 'setTimeout(() => {}, 60000);');
+    const controller = new AbortController();
+    const run = createTesseractOcrProvider().recognize({
+      runtime: { ...fakeRuntime(), bin: process.execPath, tessdataDir: undefined },
+      imagePath: childScript,
+      page: 1,
+      languages: ['eng'],
+      psm: 6,
+      timeoutMs: 3000,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await assert.rejects(run, { code: 'ABORTED' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('tesseractRecognizeArgs include languages, psm, oem and tessdata-dir', () => {
   const args = tesseractRecognizeArgs({

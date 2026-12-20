@@ -44,7 +44,15 @@ export async function readFileLimited(
   limits: ResourceLimits = DEFAULT_LIMITS
 ): Promise<Buffer> {
   const { readFile, stat } = await import('node:fs/promises');
-  const st = await stat(path);
+  let st;
+  try {
+    st = await stat(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      throw new DocumentError('FILE_NOT_FOUND', `File not found: ${path}`, err);
+    }
+    throw err;
+  }
   assertMaxBytes(st.size, limits.maxFileBytes);
   return readFile(path);
 }

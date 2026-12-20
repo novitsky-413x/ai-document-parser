@@ -1,0 +1,6 @@
+﻿Name,Notes,Tags,Amount
+"Alice ""A."" Smith","Line one
+Line two with; semicolon","alpha;beta",120.50
+"Иван Петров","Строка 1
+Строка 2 — проверка кириллицы","ru;doc",990
+"Plain Row","Simple value","simple",0

@@ -1,6 +1,11 @@
 import JSZip from 'jszip';
 import { DocumentError, wrapError } from '../utils/errors.js';
 import { decodeXmlEntities } from '../utils/xml.js';
+import {
+  assertMaxSpreadsheetCells,
+  DEFAULT_LIMITS,
+  type ResourceLimits,
+} from '../utils/limits.js';
 import { loadZipBuffer } from '../utils/zip.js';
 import { parseCodeStyleId } from '../utils/code-style.js';
 import { coalesceAdjacentBlockquotes, isQuoteStyleId } from '../utils/quote-style.js';
@@ -454,14 +459,22 @@ function parseOdpBody(xml: string): import('../ir/types.js').CanonicalPresentati
   return { kind: 'presentation', format: 'odp', slides };
 }
 
-export async function parseOdfBuffer(buf: Buffer, kind: OdfKind): Promise<ParsedCanonical> {
+export async function parseOdfBuffer(
+  buf: Buffer,
+  kind: OdfKind,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<ParsedCanonical> {
   try {
-    const zip = await loadZipBuffer(buf);
+    const zip = await loadZipBuffer(buf, limits);
     const content = zip.file('content.xml');
     if (!content) throw new DocumentError('PARSE_FAILED', 'Invalid ODF: missing content.xml');
     const xml = await content.async('string');
     if (kind === 'ods') {
       const workbook = parseOdsBody(xml);
+      for (const sheet of workbook.sheets) {
+        const cells = sheet.rows.reduce((n, row) => n + row.length, 0);
+        assertMaxSpreadsheetCells(cells, limits.maxSpreadsheetCells);
+      }
       return buildParsedCanonical(workbook, [
         { code: 'ODF_BASIC_PARSE', message: 'ODS parsed with basic ODF table extraction.' },
       ]);
@@ -483,9 +496,12 @@ export async function parseOdfBuffer(buf: Buffer, kind: OdfKind): Promise<Parsed
   }
 }
 
-export async function detectOdfKind(buf: Buffer): Promise<OdfKind | null> {
+export async function detectOdfKind(
+  buf: Buffer,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<OdfKind | null> {
   try {
-    const zip = await loadZipBuffer(buf);
+    const zip = await loadZipBuffer(buf, limits);
     const mimeFile = zip.file('mimetype');
     if (mimeFile) {
       const mime = (await mimeFile.async('string')).trim();

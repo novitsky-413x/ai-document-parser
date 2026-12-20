@@ -1,6 +1,7 @@
 import path from 'node:path';
 import * as CFB from 'cfb';
 import { DocumentError } from '../utils/errors.js';
+import { DEFAULT_LIMITS, type ResourceLimits } from '../utils/limits.js';
 import { readFileLimited } from '../utils/zip.js';
 import { writeDocx } from '../write/docx.js';
 
@@ -112,12 +113,15 @@ export async function readLegacyDocBuffer(buf: Buffer): Promise<{
   return { text, paragraphs, source: 'ai-document-parser-doc-binary' };
 }
 
-export async function readLegacyDoc(filePath: string): Promise<{
+export async function readLegacyDoc(
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<{
   text: string;
   paragraphs: string[];
   source: 'ai-document-parser-doc-binary';
 }> {
-  const buf = await readFileLimited(filePath);
+  const buf = await readFileLimited(filePath, limits);
   return readLegacyDocBuffer(buf);
 }
 

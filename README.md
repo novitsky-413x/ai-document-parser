@@ -21,11 +21,29 @@ The package is **ESM-only** (`"type": "module"`). Import it with `import { … }
 ## Quick start
 
 ```ts
-import { parseDocument, convertDocument, editDocument, writeDocument } from 'ai-document-parser';
+import {
+  parseDocument,
+  convertDocument,
+  editDocument,
+  writeDocument,
+  detectFormat,
+  chunkDocument,
+} from 'ai-document-parser';
 
-// Parse
+// Parse (accepts file path, Buffer, Uint8Array, ArrayBuffer, or raw text)
 const result = await parseDocument('report.docx', { output: 'text' });
 // output: 'text' | 'structured' | 'ast' | 'chunks'
+// options: { format?, inputType?: 'auto' | 'path' | 'text', limits?, chunk?: { maxChars?, overlap? }, ocr? }
+
+// Multi-page PDF structured output includes 1:1 page breakdown, status diagnostics & metadata
+const pdf = await parseDocument('manual.pdf', { output: 'structured' });
+// pdf.structured => { format: 'pdf', pageCount, pages: [{ page, text, blocks, paragraphs, status?, ocrUsed?, error? }], blocks, paragraphs }
+// pdf.metadata   => { pageCount, title?, author? }
+
+// Format detection & provenance-aware RAG chunks:
+// output: 'chunks' keeps result.chunks: string[] (JSON in text) and adds result.richChunks: DocumentChunk[]
+const fmt = await detectFormat(buffer);
+const chunks = chunkDocument(pdf, { maxChars: 800, overlap: 100 });
 
 // Convert preserves structure where possible (headings, tables, emphasis)
 const { value } = await convertDocument('report.docx', 'md');
@@ -83,10 +101,11 @@ See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
 | docx            | yes       | md/html/text/chunks/docx/odt/rtf/epub     | surgical replace/append; rewrite | plain / blocks / md  |
 | xlsx / xls      | yes       | csv/md/html/text/chunks                   | patchCells (surgical)          | yes                  |
 | pptx            | yes       | md/html/text/chunks                       | surgical replace              | plain / blocks / md  |
+| eml             | headers, body, attachment metadata | text/chunks | - | - |
 | pdf             | text + OCR of empty pages | md/html/text/chunks              | —                              | plain text           |
 | images (png/jpg/tiff/gif/webp/bmp) | OCR text | md/html/text/chunks                | —                              | —                    |
 | md / html       | yes       | md/html/text/csv/chunks/docx/odt/rtf/epub | rewrite                        | via flow rewrite     |
-| csv             | yes       | md/html/text/csv/chunks/docx/odt/rtf/epub | —                              | —                    |
+| csv / tsv       | yes (delimiter autodetect) | md/html/text/csv/chunks/docx/odt/rtf/epub | —                              | —                    |
 | legacy .doc     | heuristic | md/html/text/chunks/docx/odt/rtf/epub     | —                              | via convertDocToDocx |
 | odt             | yes       | md/html/text/chunks/docx/odt/rtf/epub     | surgical replace; rewrite     | plain / blocks / md  |
 | ods             | yes       | csv/md/html/text/chunks                   | patchCells (rewrite)           | —                    |
@@ -96,7 +115,7 @@ See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
 
 Notes:
 
-- Convert → **md/html** preserves structure for DOCX (headings, tables, bold/italic/strike, ordered lists, hyperlinks, footnotes; images omitted), HTML, CSV (GFM table), PPTX slides, XLSX sheets. MD→md is passthrough. PDF / legacy `.doc` stay plain text (PDF may include OCR text).
+- **DOCX ↔ HTML** preserves merged cells, nested lists with independent starting numbers, table headers and captions, hyperlinks, footnotes, page breaks, inline formatting, and supported embedded images. DOCX stores list starts in native numbering definitions and keeps captions linked to their tables. Markdown and plain text cannot represent every feature; check the structured `losses` and `fidelity` fields in `ConvertResult`. An empty loss report covers tracked features, not exact visual layout. Markdown-to-Markdown remains passthrough.
 - Write with `format: 'html'` keeps layout in DOCX/ODT: alignment, spacing, indents, line height, font size/family/color, letter-spacing, page breaks, body defaults and `@page` size/margins (inline `style` + simple `<style>` rules); unsupported CSS is reported as `HTML_STYLE_IGNORED`.
 - Convert target `pdf` is **not** supported (create PDF with `writeDocument`).
 - Convert target `pptx` / `pdf` is **not** supported by design (create with `writeDocument`). Convert **from** pptx/odp is only `md|html|text|chunks` — **pptx→docx** is unsupported (not a host bug).
@@ -107,12 +126,88 @@ Notes:
 - `getCapabilities()` (CLI: `capabilities`) reports the exact per-format matrix.
 
 
+### Structured tables & embedded images
+
+```ts
+import { parseDocument, extractTables } from 'ai-document-parser';
+
+const doc = await parseDocument('report.docx', { output: 'structured', extractImages: true });
+const tables = extractTables(doc); // headers, rows, caption?, cells?, sourcePage?, sourceSheet?, toMarkdown(), toCsv()
+const images = doc.images ?? [];   // id, mediaType, alt?, width?, height?, data, base64, dataUri, byteLength
+```
+
+### Email messages (EML)
+
+Read a .eml path, a MIME message buffer, or an inline string with
+`{ format: 'eml', inputType: 'text' }`. Structured output includes message headers,
+body blocks and attachment metadata. `extractAttachments: true` adds
+`contentBase64` to each attachment in structured output. It does not create files,
+open attachments, or fetch linked resources. `includeRawContent: true` includes the
+original HTML when present. Treat it as untrusted display data. The reader covers
+plain mail and common multipart messages, not Outlook .msg or encrypted mail.
+
+### Machine-readable CLI
+
+`--json` keeps its existing output. Use `--json-v1` for exactly one versioned JSON
+object on stdout, on success or failure:
+
+```sh
+ai-document-parser read sheet.tsv --tables --json-v1
+ai-document-parser convert report.docx --to html --json-v1
+ai-document-parser capabilities --format pdf --json-v1
+```
+
+A successful message is `{ "schemaVersion": 1, "ok": true, "command": "read",
+"result": ... }`. Command failures are `{ "schemaVersion": 1, "ok": false,
+"command": "read", "error": { "code": "...", "message": "..." } }`.
+Use the error code for automation, not the message. Exit codes: `0` success,
+`2` invalid arguments, `3` missing file or I/O error, `4` document or format
+failure, `130` cancellation, `1` unexpected error. Optional progress goes to
+stderr. Conversion without `-o` marks binary output as `valueEncoding: "base64"`;
+with `-o` the result reports the destination instead. Put options before
+`--append`, which consumes remaining arguments, or before `--` followed by a
+literal input. A lone `-` reads stdin for `read`.
+
+### Stream PDF pages or chunks
+
+```sh
+ai-document-parser stream-pdf report.pdf --output pages --no-ocr
+ai-document-parser stream-pdf report.pdf --output chunks --max-chunks 100 --progress
+```
+
+The same pull-based API is available as `streamPdf(input, options)` from the
+package root and `ai-document-parser/parse`. The library yields page or chunk
+records as the consumer requests them. Each record includes `pageCount` and
+the real, one-based source page in `page.page` or `chunk.page`. Options include
+`signal`, `ocr`, `onProgress`, `limits.maxFileBytes`, `limits.maxPdfPages`,
+and, for chunks, `maxChunks` (default 10,000) and `chunk` sizing. The PDF
+bytes are still retained by the reader; output is incremental, not input.
+Streaming does not filter recurring headers using other pages. In auto OCR,
+the OCR progress total is an upper bound.
+
+The CLI writes one versioned JSON object per line. A successful stream ends with
+`{ "schemaVersion": 1, "type": "done", "ok": true, "emitted": ... }`.
+Chunk mode adds `limitReached` if it reached the requested cap, which does not
+imply there were more chunks. Failure replaces the final record with
+`{ "schemaVersion": 1, "type": "error", "ok": false, "error": { "code": "...",
+"message": "..." } }` and a nonzero exit code. Records emitted before failure
+are partial output. Use `-` for stdin, and `--progress` for stderr progress.
+Warnings for a page with no emitted chunks are available in page mode.
+
 ## OCR (scanned PDFs and images)
 
 `parseDocument` already runs OCR when a Tesseract runtime is available:
 
 - Raster images (`png`, `jpg`, `tiff`, `gif`, `webp`, `bmp`) are always OCR'd unless you pass `ocr: false`.
 - PDF pages are read with pdf.js first. Pages with almost no text (scans) are OCR'd automatically (`enabled: 'auto'`). Pass `{ enabled: true }` to OCR every page, or `ocr: false` to skip OCR.
+
+To cancel PDF extraction or OCR, pass `signal: controller.signal` and call
+`controller.abort()`. Parsing rejects with `DocumentError` code `ABORTED`, not a
+partial result. A custom OCR provider also receives the signal and should stop
+its own work when it is aborted. `onProgress` receives
+`{ phase, page, completed, total }`; `extract` and `ocr` are separate phases because
+OCR may cover only a subset of pages. Progress is reported after each completed
+page attempt.
 
 Scanned PDF pages are rendered to images with **PDFium compiled to WebAssembly** ([`@hyzyla/pdfium`](https://www.npmjs.com/package/@hyzyla/pdfium), MIT; PDFium itself is BSD-3-Clause/Apache-2.0). It ships inside the npm dependency tree (`pdfium.wasm`, ~5 MB), needs no native binary, and works the same on Windows, macOS, and Linux, so scanned-PDF OCR needs only Tesseract. `pdftoppm` (Poppler) is an optional fallback: it is used when PDFium cannot load or render a page (warning `PDF_OCR_RASTER_FALLBACK`). Set `ocr.pdfRasterizer` to `'pdfium'` or `'pdftoppm'` to force one renderer (default `'auto'`). `ADP_PDFIUM_WASM` overrides the path to `pdfium.wasm`.
 
@@ -195,8 +290,15 @@ npx ai-document-parser edit file.docx --replace "dup" "new" --all
 npx ai-document-parser write-docx out.docx --content "Hello"
 npx ai-document-parser write-xlsx out.xlsx --sheet Data --csv "a,b\n1,2"
 npx ai-document-parser write-pdf out.pdf --content "Текст" --title "Отчёт"
+npx ai-document-parser read data.tsv --tables --json
+npx ai-document-parser read report.docx --extract-images --json
+npx ai-document-parser read scan.pdf --json --progress
+npx ai-document-parser read "# Hello" --format md --input-type text --rich-chunks
+npx ai-document-parser read report.pdf --metadata
 npx ai-document-parser capabilities --format docx
 ```
+
+Verify tarball contents and public ESM entrypoints before publishing with `npm run check:pack`.
 
 ## License
 

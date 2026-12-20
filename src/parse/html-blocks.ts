@@ -4,6 +4,8 @@ import type {
   DocumentLayout,
   DocumentWarning,
   InlineRun,
+  TableCell,
+  TextAlign,
 } from '../types.js';
 import { flattenBlocksToParagraphs } from '../convert/blocks.js';
 import {
@@ -99,7 +101,7 @@ const CONTAINER_TAGS = new Set([
 
 function indexOfNextBlockTag(html: string, from: number): number {
   const re =
-    /<(h[1-6]|p|ul|ol|table|pre|hr|blockquote|div|section|article|main|header|footer|aside|nav|center|figure|figcaption|address|form|fieldset|dl|dt|dd)(?=[\s/>])/gi;
+    /<(h[1-6]|p|ul|ol|table|pre|hr|img|blockquote|div|section|article|main|header|footer|aside|nav|center|figure|figcaption|address|form|fieldset|dl|dt|dd)(?=[\s/>])/gi;
   re.lastIndex = from;
   const m = re.exec(html);
   return m ? m.index : -1;
@@ -192,7 +194,7 @@ function computeElement(el: OpenTag, ctx: HtmlCtx, scope: Scope): ComputedStyle 
   return computeStyle(decls, parent, ctx.ignored);
 }
 
-type InlineState = { style: TextStyle; href?: string; code?: boolean; tag: string; info?: OpenTag };
+type InlineState = { style: TextStyle; href?: string; code?: boolean; superscript?: boolean; subscript?: boolean; footnoteRef?: string; tag: string; info?: OpenTag };
 
 const VOID_TAGS = /^(br|hr|img|meta|link|input|wbr|col|area|source)$/;
 
@@ -204,7 +206,10 @@ function runFromState(text: string, st: InlineState, ctx: HtmlCtx): InlineRun {
   if (s.strike) r.strike = true;
   if (s.underline) r.underline = true;
   if (st.code) r.code = true;
-  if (st.href) r.href = st.href;
+  if (st.superscript) r.superscript = true;
+  if (st.subscript) r.subscript = true;
+  if (st.footnoteRef) r.footnoteRef = st.footnoteRef;
+  if (st.href && !st.footnoteRef) r.href = st.href;
   if (ctx.layout) {
     if (Math.abs(s.sizePt - ctx.base.sizePt) > 0.01) r.sizePt = round2(s.sizePt);
     if (s.font && s.font !== ctx.base.font) r.font = s.font;
@@ -277,6 +282,7 @@ function parseInline(html: string, ctx: HtmlCtx = defaultCtx(), scope: Scope = r
   while ((m = re.exec(html)) !== null) {
     const top = stack[stack.length - 1];
     if (m[3] != null || m[0] === '<') {
+      if (top.footnoteRef) continue;
       const text = decodeEntities(m[3] ?? '<').replace(/[ \t\r\n\f]+/g, ' ');
       if (text) raw.push(runFromState(text, top, ctx));
       continue;
@@ -305,8 +311,28 @@ function parseInline(html: string, ctx: HtmlCtx = defaultCtx(), scope: Scope = r
         info,
         href: top.href,
         code: top.code,
+        superscript: top.superscript,
+        subscript: top.subscript,
+        footnoteRef: top.footnoteRef,
       };
-      if (info.tag === 'a' && info.attrs.href) next.href = info.attrs.href;
+      if (info.tag === 'a' && info.attrs.href) {
+        const fnMatch = /^#fn-(.+)$/i.exec(info.attrs.href.trim());
+        const isFnRef =
+          fnMatch != null &&
+          (info.classes.includes('footnote-ref') ||
+            top.tag === 'sup' ||
+            info.attrs.role === 'doc-noteref');
+        if (isFnRef && fnMatch) {
+          next.footnoteRef = fnMatch[1];
+          next.href = undefined;
+          next.superscript = undefined;
+          raw.push({ text: `[^${fnMatch[1]}]`, footnoteRef: fnMatch[1] });
+        } else {
+          next.href = info.attrs.href;
+        }
+      }
+      if (info.tag === 'sup' && !info.classes.includes('footnote-ref')) next.superscript = true;
+      if (info.tag === 'sub') next.subscript = true;
       if (/^(code|kbd|samp|tt)$/.test(info.tag)) next.code = true;
       stack.push(next);
     }
@@ -332,20 +358,87 @@ function cellPlainText(html: string): string {
     .trim();
 }
 
-function parseTableHtml(tableHtml: string): ContentBlock {
+function parseCellRuns(cellHtml: string, ctx: HtmlCtx, scope: Scope): InlineRun[] {
+  const normalized = cellHtml
+    .replace(/<\/\s*(p|div|li|h[1-6])\s*>\s*<\s*(p|div|li|h[1-6])(\s[^>]*)?>/gi, '<br/>')
+    .replace(/<\/?\s*(p|div)(\s[^>]*)?>/gi, '');
+  return parseInline(normalized, ctx, scope);
+}
+
+function parseCellAlign(info: OpenTag): TextAlign | undefined {
+  const raw =
+    info.attrs.align ||
+    /(?:^|;)\s*text-align\s*:\s*(left|center|right|justify)/i.exec(info.style ?? '')?.[1];
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'left' || v === 'center' || v === 'right' || v === 'justify') return v;
+  return undefined;
+}
+
+function parseTableHtml(
+  tableHtml: string,
+  ctx: HtmlCtx = defaultCtx(),
+  scope: Scope = rootScope()
+): ContentBlock {
   const rows: string[][] = [];
+  const richRows: TableCell[][] = [];
+  let headerRows = 0;
+  let inLeadingHeaders = true;
+
+  const theadMatch = /<thead\b[^>]*>[\s\S]*?<\/thead\s*>/i.exec(tableHtml);
+  const theadStart = theadMatch ? theadMatch.index : -1;
+  const theadEnd = theadMatch ? theadMatch.index + theadMatch[0].length : -1;
+
   const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
   let tr: RegExpExecArray | null;
   while ((tr = trRe.exec(tableHtml)) !== null) {
-    const cells: string[] = [];
-    const cellRe = /<(td|th)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+    const insideThead = theadStart >= 0 && tr.index >= theadStart && tr.index < theadEnd;
+    const flatCells: string[] = [];
+    const rowCells: TableCell[] = [];
+    const cellRe = /<(td|th)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
     let c: RegExpExecArray | null;
     while ((c = cellRe.exec(tr[1])) !== null) {
-      cells.push(cellPlainText(c[2]));
+      const tagName = c[1].toLowerCase();
+      const openInfo = parseOpenTag(`<${tagName}${c[2]}>`);
+      const innerHtml = c[3];
+      const text = cellPlainText(innerHtml);
+      const runs = parseCellRuns(innerHtml, ctx, scope);
+      const csNum = Number(openInfo.attrs.colspan);
+      const rsNum = Number(openInfo.attrs.rowspan);
+      const colspan = Number.isInteger(csNum) && csNum > 1 ? csNum : undefined;
+      const rowspan = Number.isInteger(rsNum) && rsNum > 1 ? rsNum : undefined;
+      const isHeader = tagName === 'th' || insideThead;
+      const align = parseCellAlign(openInfo);
+
+      flatCells.push(text);
+      rowCells.push({
+        text,
+        ...(runs.length ? { runs } : {}),
+        ...(colspan ? { colspan } : {}),
+        ...(rowspan ? { rowspan } : {}),
+        ...(isHeader ? { isHeader: true } : {}),
+        ...(align ? { align } : {}),
+      });
     }
-    if (cells.length) rows.push(cells);
+    if (flatCells.length) {
+      rows.push(flatCells);
+      richRows.push(rowCells);
+      if (inLeadingHeaders && (insideThead || rowCells.every((cell) => cell.isHeader))) {
+        headerRows++;
+      } else {
+        inLeadingHeaders = false;
+      }
+    }
   }
-  return { type: 'table', rows };
+  const captionMatch = /<caption\b[^>]*>([\s\S]*?)<\/caption\s*>/i.exec(tableHtml);
+  const caption = captionMatch ? cellPlainText(captionMatch[1]).replace(/\s+/g, ' ').trim() : '';
+  return {
+    type: 'table',
+    rows,
+    cells: richRows,
+    ...(caption ? { caption } : {}),
+    ...(headerRows > 0 ? { headerRows } : {}),
+  };
 }
 
 function extractCodeLanguage(preOpen: string, codeOpen: string): string | undefined {
@@ -355,14 +448,30 @@ function extractCodeLanguage(preOpen: string, codeOpen: string): string | undefi
   return fromClass || undefined;
 }
 
+function followsOrderedList(blocks: ContentBlock[], level: number): boolean {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block.type !== 'list_item' || block.level < level) return false;
+    if (block.level === level) return block.ordered === true;
+  }
+  return false;
+}
+
 function parseListHtml(
   listHtml: string,
   depth: number,
   ordered: boolean,
   ctx: HtmlCtx = defaultCtx(),
-  scope: Scope = rootScope()
+  scope: Scope = rootScope(),
+  restart = false
 ): ContentBlock[] {
   const blocks: ContentBlock[] = [];
+  const open = listHtml.match(/^<ol\b[^>]*>/i)?.[0] ?? '';
+  const rawStart = parseOpenTag(open).attrs.start;
+  const startNum = rawStart !== undefined && /^[+-]?\d+$/.test(rawStart.trim()) ? Number(rawStart) : NaN;
+  const listStart = ordered && Number.isSafeInteger(startNum) && startNum !== 1 ? startNum
+    : ordered && restart ? 1 : undefined;
+  let firstItem = true;
   const inner = listHtml.replace(/^<(ul|ol)\b[^>]*>/i, '').replace(/<\/(ul|ol)\s*>$/i, '');
   let i = 0;
   while (i < inner.length) {
@@ -394,7 +503,7 @@ function parseListHtml(
       if (nEnd < 0) break;
       const nestedXml = body.slice(nm.index, nEnd);
       const isOl = /^<ol\b/i.test(nestedXml);
-      nestedBlocks.push(...parseListHtml(nestedXml, depth + 1, isOl, ctx, scope));
+      nestedBlocks.push(...parseListHtml(nestedXml, depth + 1, isOl, ctx, scope, followsOrderedList(nestedBlocks, depth + 1)));
       cursor = nEnd;
       nestedRe.lastIndex = nEnd;
     }
@@ -405,13 +514,15 @@ function parseListHtml(
       style: liStyle,
       ancestors: [...scope.ancestors, liInfo],
     });
-    if (runsToText(runs).trim() || !nestedBlocks.length) {
+    if (runsToText(runs).trim() || !nestedBlocks.length || (firstItem && listStart !== undefined)) {
       blocks.push({
         type: 'list_item',
         level: depth,
         ...(ordered ? { ordered: true } : {}),
+        ...(firstItem && listStart !== undefined ? { start: listStart } : {}),
         runs: runs.length ? runs : [{ text: ' ' }],
       });
+      firstItem = false;
     }
     blocks.push(...nestedBlocks);
     i = end;
@@ -505,6 +616,58 @@ function collapseSiblingMargins(blocks: ContentBlock[]): void {
   if (blocks[0]?.type === 'blockquote') collapseSiblingMargins(blocks[0].blocks);
 }
 
+function imageBlockFromTag(info: OpenTag): ContentBlock | null {
+  const src = info.attrs.src?.trim();
+  if (!src) return null;
+  const alt = info.attrs.alt;
+  const mimeMatch = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(src);
+  const mediaType = mimeMatch ? mimeMatch[1].toLowerCase() : undefined;
+  const w = Number(info.attrs.width);
+  const h = Number(info.attrs.height);
+  const width = Number.isFinite(w) && w > 0 ? Math.round(w) : undefined;
+  const height = Number.isFinite(h) && h > 0 ? Math.round(h) : undefined;
+  return {
+    type: 'image',
+    src,
+    ...(alt !== undefined ? { alt } : {}),
+    ...(mediaType ? { mediaType } : {}),
+    ...(width ? { width } : {}),
+    ...(height ? { height } : {}),
+  };
+}
+
+function parseFootnotesSection(innerHtml: string, ctx: HtmlCtx, scope: Scope): ContentBlock[] {
+  const defs: ContentBlock[] = [];
+  let i = 0;
+  while (i < innerHtml.length) {
+    const liAt = innerHtml.toLowerCase().indexOf('<li', i);
+    if (liAt < 0) break;
+    const after = innerHtml.charAt(liAt + 3);
+    if (after && !/[\s/>]/.test(after)) {
+      i = liAt + 3;
+      continue;
+    }
+    const end = findBalancedHtmlEnd(innerHtml, liAt);
+    if (end < 0) {
+      i = liAt + 3;
+      continue;
+    }
+    const liHtml = innerHtml.slice(liAt, end);
+    const openEnd = liHtml.indexOf('>') + 1;
+    const openInfo = parseOpenTag(liHtml.slice(0, openEnd));
+    let body = liHtml.slice(openEnd).replace(/<\/li\s*>$/i, '');
+    body = body.replace(/<a\b[^>]*footnote-backref[^>]*>[\s\S]*?<\/a\s*>/gi, '');
+    const rawId = openInfo.id ?? '';
+    const id = rawId.replace(/^fn-/i, '') || `fn${defs.length + 1}`;
+    const nested = parseFlow(body, ctx, scope);
+    if (nested.length) {
+      defs.push({ type: 'footnote_def', id, blocks: nested });
+    }
+    i = end;
+  }
+  return defs;
+}
+
 function parseFlow(html: string, ctx: HtmlCtx, scope: Scope): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   let pendingBreak = false;
@@ -545,6 +708,12 @@ function parseFlow(html: string, ctx: HtmlCtx, scope: Scope): ContentBlock[] {
       i = at + open[0].length;
       continue;
     }
+    if (tag === 'img') {
+      const imgBlock = imageBlockFromTag(info);
+      if (imgBlock) push(imgBlock);
+      i = at + open[0].length;
+      continue;
+    }
 
     const end = findBalancedHtmlEnd(html, at);
     if (end < 0) {
@@ -563,15 +732,30 @@ function parseFlow(html: string, ctx: HtmlCtx, scope: Scope): ContentBlock[] {
     } else if (tag === 'p') {
       const runs = parseInline(inner, ctx, child);
       const layout = layoutFor(comp, ctx);
+      const imgBlocks: ContentBlock[] = [];
+      const imgRe = /<img\b[^>]*>/gi;
+      let im: RegExpExecArray | null;
+      while ((im = imgRe.exec(inner)) !== null) {
+        const b = imageBlockFromTag(parseOpenTag(im[0]));
+        if (b) imgBlocks.push(b);
+      }
       if (runsToText(runs).trim()) push({ type: 'paragraph', runs, ...(layout ? { layout } : {}) });
       else if (layout?.pageBreakBefore) pendingBreak = true;
+      if (imgBlocks.length) push(...imgBlocks);
     } else if (CONTAINER_TAGS.has(tag)) {
-      const nested = parseFlow(inner, ctx, child);
-      applyContainerBox(nested, comp.box, ctx);
-      if (nested.length) push(...nested);
-      else if (comp.box.pageBreakBefore) pendingBreak = true;
+      if ((tag === 'section' || tag === 'div') && info.classes.includes('footnotes')) {
+        const fnDefs = parseFootnotesSection(inner, ctx, child);
+        if (fnDefs.length) push(...fnDefs);
+      } else {
+        const nested = parseFlow(inner, ctx, child);
+        applyContainerBox(nested, comp.box, ctx);
+        if (nested.length) push(...nested);
+        else if (!ctx.layout && (info.classes.includes('page-break') || comp.box.pageBreakBefore)) {
+          push({ type: 'page_break' });
+        } else if (comp.box.pageBreakBefore) pendingBreak = true;
+      }
     } else if (tag === 'table') {
-      const table = parseTableHtml(el);
+      const table = parseTableHtml(el, ctx, child);
       if (table.type === 'table' && table.rows.length) push(table);
     } else if (tag === 'pre') {
       const preOpen = /^<pre\b[^>]*>/i.exec(el)?.[0] ?? '';
@@ -584,7 +768,7 @@ function parseFlow(html: string, ctx: HtmlCtx, scope: Scope): ContentBlock[] {
         ...(language ? { language } : {}),
       });
     } else if (tag === 'ul' || tag === 'ol') {
-      push(...parseListHtml(el, 0, tag === 'ol', ctx, scope));
+      push(...parseListHtml(el, 0, tag === 'ol', ctx, scope, followsOrderedList(blocks, 0)));
     } else if (tag === 'blockquote') {
       const nested = parseFlow(inner, ctx, child);
       applyContainerBox(nested, { ...comp.box, marginLeftPt: undefined }, ctx);

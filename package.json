@@ -1,6 +1,6 @@
 {
     "name": "ai-document-parser",
-    "version": "0.3.114",
+    "version": "0.3.115",
     "description": "Parse, convert, surgically edit, and write office documents for AI agents and Node apps — permissive deps only",
     "license": "MIT",
     "type": "module",
@@ -47,11 +47,12 @@
     ],
     "scripts": {
         "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
-        "test": "npm run build && node --test --import tsx test/unit/baseline.test.ts test/unit/regressions.test.ts test/unit/pdf-structure.test.ts test/unit/html-table-breaks.test.ts test/unit/atomic-write.test.ts test/unit/ocr-archive.test.ts test/unit/ocr-runtime-script.test.ts test/unit/ocr-options.test.ts test/unit/ocr-runtime.test.ts test/unit/ocr-pipeline.test.ts test/unit/scanned-pdf-ocr.test.ts test/unit/html-docx-layout.test.ts test/integration/roundtrip.test.ts test/integration/open-formats.test.ts test/integration/stabilization.test.ts test/integration/rich-write.test.ts test/integration/surgical-edit.test.ts test/integration/books.test.ts",
-        "test:watch": "node --test --watch --import tsx test/unit/baseline.test.ts test/unit/regressions.test.ts test/unit/pdf-structure.test.ts test/unit/html-table-breaks.test.ts test/unit/atomic-write.test.ts test/unit/ocr-archive.test.ts test/unit/ocr-runtime-script.test.ts test/unit/ocr-options.test.ts test/unit/ocr-runtime.test.ts test/unit/ocr-pipeline.test.ts test/unit/scanned-pdf-ocr.test.ts test/unit/html-docx-layout.test.ts test/integration/roundtrip.test.ts test/integration/open-formats.test.ts test/integration/stabilization.test.ts test/integration/rich-write.test.ts test/integration/surgical-edit.test.ts test/integration/books.test.ts",
+        "test": "npm run build && node --test --import tsx test/unit/baseline.test.ts test/unit/regressions.test.ts test/unit/pdf-structure.test.ts test/unit/pdf-pages.test.ts test/unit/chunks-and-ast.test.ts test/unit/detect-limits-and-fixtures.test.ts test/unit/contract-matrix.test.ts test/unit/eml.test.ts test/unit/tsv-and-delimiters.test.ts test/unit/tables-and-images.test.ts test/unit/cli-options.test.ts test/unit/html-table-breaks.test.ts test/unit/atomic-write.test.ts test/unit/ocr-archive.test.ts test/unit/ocr-runtime-script.test.ts test/unit/ocr-options.test.ts test/unit/ocr-runtime.test.ts test/unit/ocr-pipeline.test.ts test/unit/scanned-pdf-ocr.test.ts test/unit/html-docx-layout.test.ts test/unit/conversion-fidelity.test.ts test/integration/roundtrip.test.ts test/integration/open-formats.test.ts test/integration/stabilization.test.ts test/integration/rich-write.test.ts test/integration/surgical-edit.test.ts test/integration/books.test.ts",
+        "test:watch": "node --test --watch --import tsx test/unit/baseline.test.ts test/unit/regressions.test.ts test/unit/pdf-structure.test.ts test/unit/pdf-pages.test.ts test/unit/chunks-and-ast.test.ts test/unit/detect-limits-and-fixtures.test.ts test/unit/contract-matrix.test.ts test/unit/eml.test.ts test/unit/tsv-and-delimiters.test.ts test/unit/tables-and-images.test.ts test/unit/cli-options.test.ts test/unit/html-table-breaks.test.ts test/unit/atomic-write.test.ts test/unit/ocr-archive.test.ts test/unit/ocr-runtime-script.test.ts test/unit/ocr-options.test.ts test/unit/ocr-runtime.test.ts test/unit/ocr-pipeline.test.ts test/unit/scanned-pdf-ocr.test.ts test/unit/html-docx-layout.test.ts test/unit/conversion-fidelity.test.ts test/integration/roundtrip.test.ts test/integration/open-formats.test.ts test/integration/stabilization.test.ts test/integration/rich-write.test.ts test/integration/surgical-edit.test.ts test/integration/books.test.ts",
         "test:smoke": "node scripts/smoke-scratch.mjs",
         "typecheck": "tsc -p tsconfig.json --noEmit",
         "check-licenses": "node scripts/check-licenses.mjs",
+        "check:pack": "node scripts/pack-smoke.mjs",
         "prepublishOnly": "npm run check-licenses && npm test"
     },
     "repository": {

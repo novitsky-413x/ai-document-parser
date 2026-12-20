@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { DocumentError } from '../utils/errors.js';
 import { decodeXmlEntities, escapeXml } from '../utils/xml.js';
+import { DEFAULT_LIMITS, type ResourceLimits } from '../utils/limits.js';
 import { loadZipBuffer, readFileLimited } from '../utils/zip.js';
 import { writeFileAtomic } from '../utils/paths.js';
 import type { DocxStructured } from '../types.js';
@@ -24,9 +25,12 @@ function isDocPart(name: string): boolean {
   );
 }
 
-async function loadZip(filePath: string): Promise<JSZip> {
-  const buf = await readFileLimited(filePath);
-  return loadZipBuffer(buf);
+async function loadZip(
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
+): Promise<JSZip> {
+  const buf = await readFileLimited(filePath, limits);
+  return loadZipBuffer(buf, limits);
 }
 
 /** One <w:t> element in a paragraph: its span within the paragraph XML plus decoded text. */
@@ -183,9 +187,10 @@ export async function appendDocxParagraphs(
 }
 
 export async function readDocxStructured(
-  filePath: string
+  filePath: string,
+  limits: ResourceLimits = DEFAULT_LIMITS
 ): Promise<DocxStructured> {
-  const zip = await loadZip(filePath);
+  const zip = await loadZip(filePath, limits);
   if (!zip.file('word/document.xml')) {
     throw new DocumentError('PARSE_FAILED', 'Invalid docx: missing word/document.xml');
   }
@@ -193,9 +198,10 @@ export async function readDocxStructured(
 }
 
 export async function readDocxStructuredFromBuffer(
-  buf: Buffer
+  buf: Buffer,
+  limits: ResourceLimits = DEFAULT_LIMITS
 ): Promise<DocxStructured> {
-  const zip = await loadZipBuffer(buf);
+  const zip = await loadZipBuffer(buf, limits);
   if (!zip.file('word/document.xml')) {
     throw new DocumentError('PARSE_FAILED', 'Invalid docx: missing word/document.xml');
   }

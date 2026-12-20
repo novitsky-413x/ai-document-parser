@@ -1,4 +1,4 @@
-import type { BlockLayout, ContentBlock, DocumentWarning, InlineRun } from '../types.js';
+import type { BlockLayout, ContentBlock, DocumentWarning, InlineRun, TextAlign } from '../types.js';
 
 /** Rich inline span in canonical flow documents. */
 export type CanonicalInline = InlineRun & {
@@ -16,13 +16,13 @@ export type CanonicalFlowBlock =
       layout?: BlockLayout;
     }
   | { type: 'paragraph'; runs: CanonicalInline[]; layout?: BlockLayout }
-  | { type: 'list'; ordered?: boolean; items: CanonicalFlowBlock[][] }
-  | { type: 'table'; headerRows?: number; rows: CanonicalTableCell[][] }
+  | { type: 'list'; ordered?: boolean; start?: number; items: CanonicalFlowBlock[][] }
+  | { type: 'table'; headerRows?: number; caption?: string; rows: CanonicalTableCell[][] }
   | { type: 'blockquote'; blocks: CanonicalFlowBlock[] }
   | { type: 'code'; text: string; language?: string }
   | { type: 'thematic_break' }
   | { type: 'page_break' }
-  | { type: 'image'; src: string; alt?: string }
+  | { type: 'image'; src: string; alt?: string; mediaType?: string; width?: number; height?: number }
   | { type: 'footnote_def'; id: string; blocks: CanonicalFlowBlock[] };
 
 export type CanonicalTableCell = {
@@ -30,6 +30,8 @@ export type CanonicalTableCell = {
   runs?: CanonicalInline[];
   colspan?: number;
   rowspan?: number;
+  isHeader?: boolean;
+  align?: TextAlign;
 };
 
 export type FlowChapter = {

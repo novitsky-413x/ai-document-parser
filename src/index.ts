@@ -4,7 +4,10 @@
  * Import from this package root (or subpaths).
  */
 
-export { parseDocument, convertDocToDocx } from './parse/index.js';
+export { parseDocument, convertDocToDocx, detectFormat } from './parse/index.js';
+export { chunkDocument } from './convert/emit.js';
+export { streamPdf, type PdfStreamOptions, type PdfStreamEvent } from './parse/pdf.js';
+export { DEFAULT_LIMITS } from './utils/limits.js';
 export {
   resolveOcrRuntime,
   normalizeOcrOptions,
@@ -37,12 +40,24 @@ export {
   writeOdtFromBlocks,
   writePptxFromBlocks,
 } from './write/index.js';
+export { extractTables } from './parse/tables.js';
+export { detectDelimiter } from './parse/text-formats.js';
 export { DocumentError } from './utils/errors.js';
 export { getCapabilities } from './adapters/registry.js';
 
 export type {
+  DocumentFormat,
+  DocumentInputType,
+  PdfPageStatus,
   ParseOptions,
+  EmlAttachment,
+  EmlStructured,
+  ParseProgress,
   ParseOutputMode,
+  ChunkOptions,
+  DocumentChunk,
+  DocumentMetadata,
+  ResourceLimits,
   ConvertFormat,
   ConvertOptions,
   OcrOptions,
@@ -55,6 +70,10 @@ export type {
   OcrRecognizeResult,
   OcrWord,
   ConvertResult,
+  ConversionLoss,
+  ConversionLossCode,
+  ConversionFidelity,
+  TableCell,
   DocumentInput,
   DocumentResult,
   DocumentWarning,
@@ -62,6 +81,17 @@ export type {
   SpreadsheetStructured,
   LegacyDocStructured,
   PptxStructured,
+  PdfPage,
+  PdfStructured,
+  EpubStructured,
+  Fb2Structured,
+  CsvStructured,
+  TsvStructured,
+  ExtractedTable,
+  ExtractedImage,
+  HtmlStructured,
+  MarkdownStructured,
+  ImageStructured,
   ContentBlock,
   InlineRun,
   BlockLayout,

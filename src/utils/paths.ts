@@ -13,6 +13,7 @@ function looksLikeRawContent(s: string): boolean {
   if (s.includes('\n') || s.includes('\r')) return true;
   if (/^#{1,6}\s/.test(s)) return true;
   if (/^\s*<\w+/i.test(s)) return true;
+  if (/<\/?[a-zA-Z][\w-]*[\s>/]/.test(s)) return true;
   if (/^\s*[-*+]\s+/.test(s)) return true;
   if (/^\s*\d+\.\s+/.test(s)) return true;
   if (s.length > 512 && !/[\\/]/.test(s) && !/\.\w{1,8}$/.test(s)) return true;
